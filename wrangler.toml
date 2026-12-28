@@ -1,0 +1,24 @@
+name = "xzchat-web-app"
+main = "apk-kit/worker.js"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# Configure in Cloudflare Dashboard -> xzchat-web-app -> Settings -> Bindings:
+# - KV Namespace binding named: LIMIT_KV
+#
+# Configure in Cloudflare Dashboard -> xzchat-web-app -> Settings -> Variables and Secrets:
+# - GEMINI_API_KEY
+# - GEMINI_API_KEY_2 (optional failover)
+# - SESSION_SECRET (recommended random signing key)
+# - PORTAL_PASSCODE (Team Portal access lock password)
+# - TEAM_OWNER_PASSCODE
+# - TEAM_KANAN_PASSCODE
+# - TEAM_KIRI_PASSCODE
+# - GOOGLE_CLIENT_ID (optional Google Sign-In)
+# - TURNSTILE_SECRET_KEY (optional Cloudflare Turnstile)
+# - ALLOWED_ORIGINS (optional comma-separated origins)

@@ -53,17 +53,30 @@ export async function apiFetch<T = unknown>(
     credentials: 'include',
   });
 
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  const data = (isJson ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
   if (!res.ok) {
     if (res.status === 401 && !url.startsWith('/api/auth/') && onUnauthorizedCb && !unauthorizedFired) {
       unauthorizedFired = true;
       clearAuthToken();
       onUnauthorizedCb();
     }
+    const fallbackError =
+      res.status === 405
+        ? 'Backend API (/api) belum aktif di deployment ini. Pastikan Worker backend aktif dan LIMIT_KV terhubung (atau atur VITE_API_BASE_URL).'
+        : 'Terjadi kesalahan saat menghubungi server.';
     throw new ApiError(
-      typeof data.error === 'string' ? data.error : 'Terjadi kesalahan saat menghubungi server.',
+      typeof data.error === 'string' ? data.error : fallbackError,
       res.status,
       data
+    );
+  }
+  if (url.startsWith('/api/') && !isJson) {
+    throw new ApiError(
+      'Backend API (/api) mengembalikan halaman non-JSON. Pastikan Worker backend aktif dan melayani rute /api/*.',
+      502,
+      {}
     );
   }
   return data as T;

@@ -768,16 +768,22 @@ async function callGeminiWithFailover(env, userMessage, lang, history, image) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    // Serve frontend static assets & SPA fallback when deployed as a unified Worker
+    if (!path.startsWith('/api/') && env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
     const cors = corsHeadersFor(request, env);
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: cors });
     }
     if (!env.LIMIT_KV) {
-      return jsonRes({ error: 'KV Binding LIMIT_KV belum terhubung di Cloudflare Worker.' }, 500, cors);
+      return jsonRes({ error: 'KV Binding LIMIT_KV belum terhubung di Cloudflare Worker (Settings → Bindings → Add KV namespace).' }, 500, cors);
     }
 
-    const url = new URL(request.url);
-    const path = url.pathname;
     const ip = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
     const secret = await getSigningSecret(env);
 
