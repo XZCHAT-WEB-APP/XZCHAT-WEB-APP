@@ -29,7 +29,7 @@ Folder ini berisi berkas lengkap untuk menjalankan **XZChat** di **Cloudflare Pa
    - **Build command:** `npm run build`
    - **Build output directory:** `dist`
 3. Tambahkan Environment Variable `VITE_API_BASE_URL` berisi URL HTTPS Worker Anda (dan opsional `VITE_GOOGLE_CLIENT_ID` / `VITE_TURNSTILE_SITE_KEY`).
-4. Deploy! Berkas `public/_redirects` sudah otomatis menangani SPA routing.
+4. Deploy! Cloudflare Pages otomatis menangani SPA routing tanpa berkas `_redirects` (di Workers Static Assets, aktifkan `Single-page application` pada pengaturan `not_found_handling` bila diperlukan).
 
 ## 4. Build APK Android (Android Studio)
 1. Buat proyek Android baru (**Empty Views Activity**, package `com.xzchat.app`).
