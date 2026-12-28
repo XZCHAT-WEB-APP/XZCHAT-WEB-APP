@@ -1,0 +1,18 @@
+{
+  "name": "XZChat — Secure AI & ID Messenger",
+  "short_name": "XZChat",
+  "description": "Obrolanmu, sejernih langit pagi. Chat pribadi berbasis ID, stiker audio/video, penyimpanan lokal terenkripsi, dan asisten XZURE AI.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#012a20",
+  "theme_color": "#012a20",
+  "icons": [
+    {
+      "src": "/icons/xzchat-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

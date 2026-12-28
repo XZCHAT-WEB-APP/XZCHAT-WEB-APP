@@ -1,0 +1,6 @@
+{
+  "name": "XZChat",
+  "description": "Aplikasi chat elegan berlangit awan dengan Login Google, verifikasi CAPTCHA, pencarian kontak khusus ID, stiker audio/video sekali putar yang dapat diputar ulang, penyimpanan lokal terenkripsi, dan asisten XZURE AI.",
+  "requestFramePermissions": ["camera", "geolocation", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1042 @@
+
+Peningkatan Visual & Kredibilitas di index.html Ini
+
+1. Estetika Mewah (Dark Obsidian + Emerald + Gold Accent): Menggunakan efek glassmorphism (backdrop-filter: blur), tipografi modern (Plus Jakarta Sans & JetBrains Mono untuk nomor ID), animasi transisi mulus antar-layar, dan gelembung chat bergradasi halus.
+2. Indikator Keamanan yang Membangun Kepercayaan:
+	• Layar login menampilkan lencana resmi AES-256 Local Vault, Zero-Cloud Chat Storage, dan Google OAuth Verified.
+	• Di bagian atas ruang obrolan terdapat banner keamanan bergaya WhatsApp/Signal ("Pesan dienkripsi secara lokal di perangkat ini dengan AES-256-GCM. Server tidak menyimpan riwayat percakapan Anda.").
+	• Modal Info Keamanan & Profil saat mengklik header untuk melihat status enkripsi aktif, ID perangkat terisolasi, dan status proteksi Turnstile.
+3. Interaksi Native App: Toast notification halus (menggantikan alert() browser bawaan yang kaku) dan modal input kustom saat menambah ID kontak (menggantikan prompt() standar).
+
+Kode Full Aplikasi Tampilan Premium (index.html — Siap Pakai)
+
+Salin kode utuh ini menjadi index.html, isi 4 konfigurasi di bagian <script>, lalu jalankan node obfuscate.js sebelum di-upload ke Cloudflare Pages dan dibungkus menjadi APK. (Kode server worker.js dari jawaban sebelumnya tetap cocok 100% dan tidak perlu diubah).
+html
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>AetherVault — Secure AI & ID Messenger</title>
+  <link rel="preconnect" href="https://googleapis.com">
+  <link rel="preconnect" href="https://gstatic.com" crossorigin>
+  <link href="https://googleapis.com" rel="stylesheet">
+  <script src="https://google.com" async defer></script>
+  <script src="https://cloudflare.com" async defer></script>
+  <style>
+    :root {
+      --bg-base: #070b0e;
+      --bg-surface: #0e151a;
+      --bg-glass: rgba(20, 29, 36, 0.85);
+      --bg-card: #131d24;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --accent-emerald: #10b981;
+      --accent-emerald-glow: rgba(16, 185, 129, 0.25);
+      --accent-gold: #f59e0b;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      background: var(--bg-base);
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+
+    /* ================= TOAST NOTIFICATION ================= */
+    #toastBox {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-80px);
+      background: rgba(16, 185, 129, 0.95);
+      color: #042f2e;
+      font-weight: 700;
+      font-size: 12px;
+      padding: 9px 16px;
+      border-radius: 999px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+      z-index: 999;
+      transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    #toastBox.show { transform: translateX(-50%) translateY(0); }
+    #toastBox.err { background: rgba(239, 68, 68, 0.95); color: #fff; }
+
+    /* ================= LAYAR LOGIN PREMIUM ================= */
+    #loginScreen {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 28px 24px;
+      text-align: center;
+      background: radial-gradient(circle at 50% 15%, rgba(16, 185, 129, 0.14), transparent 60%), var(--bg-base);
+    }
+
+    .brand-shield {
+      width: 68px;
+      height: 68px;
+      border-radius: 20px;
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.2), rgba(6, 78, 59, 0.4));
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 18px;
+      box-shadow: 0 0 35px var(--accent-emerald-glow);
+    }
+
+    .brand-title {
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+      background: linear-gradient(90deg, #ffffff, #a7f3d0);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      margin-bottom: 8px;
+    }
+
+    .brand-desc {
+      color: var(--text-secondary);
+      font-size: 13.5px;
+      max-width: 310px;
+      line-height: 1.55;
+      margin-bottom: 24px;
+    }
+
+    .trust-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      width: 100%;
+      max-width: 320px;
+      margin-bottom: 28px;
+    }
+
+    .trust-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 10px;
+      text-align: left;
+    }
+
+    .trust-card strong {
+      display: block;
+      font-size: 11px;
+      color: var(--accent-emerald);
+      margin-bottom: 2px;
+    }
+
+    .trust-card span {
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      line-height: 1.3;
+      display: block;
+    }
+
+    .login-footer-note {
+      margin-top: 22px;
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* ================= APLIKASI UTAMA ================= */
+    #mainApp {
+      display: none;
+      flex-direction: column;
+      height: 100dvh;
+    }
+
+    .home-header {
+      background: var(--bg-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border-subtle);
+      z-index: 10;
+    }
+
+    .my-id-box { display: flex; flex-direction: column; cursor: pointer; }
+    .my-id-top { display: flex; align-items: center; gap: 6px; }
+    .app-wordmark { font-size: 16px; font-weight: 700; color: var(--text-primary); letter-spacing: -0.3px; }
+
+    .role-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(148, 163, 184, 0.15);
+      color: var(--text-secondary);
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+    }
+    .role-tag.OWNER {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.25), rgba(180, 83, 9, 0.35));
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+    .role-tag.TANGAN_KANAN {
+      background: rgba(59, 130, 246, 0.2);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.4);
+    }
+    .role-tag.TANGAN_KIRI {
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+    }
+
+    .my-id-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11.5px;
+      color: var(--accent-emerald);
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      padding: 2px 8px;
+      border-radius: 6px;
+      width: fit-content;
+    }
+
+    .header-actions { display: flex; gap: 8px; align-items: center; }
+    .btn-primary {
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #022c22;
+      border: none;
+      padding: 7px 12px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(16, 185, 129, 0.25);
+    }
+    .btn-ghost {
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      padding: 7px 10px;
+      border-radius: 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* Security Banner Bar */
+    .vault-status-bar {
+      background: rgba(16, 185, 129, 0.06);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 6px 16px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .dot-live {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-emerald);
+      display: inline-block;
+      margin-right: 6px;
+      box-shadow: 0 0 8px var(--accent-emerald);
+    }
+
+    /* Daftar Kontak */
+    #contactListView {
+      flex: 1;
+      overflow-y: auto;
+      background: var(--bg-base);
+    }
+
+    .chat-item {
+      display: flex;
+      align-items: center;
+      padding: 14px 16px;
+      gap: 13px;
+      border-bottom: 1px solid var(--border-subtle);
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .chat-item:active { background: var(--bg-card); }
+
+    .avatar-circle {
+      width: 46px;
+      height: 46px;
+      border-radius: 15px;
+      background: linear-gradient(135deg, #1e293b, #0f172a);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 700;
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+    .avatar-circle.ai {
+      background: linear-gradient(135deg, #10b981, #047857);
+      color: #022c22;
+      border: none;
+      box-shadow: 0 4px 14px rgba(16, 185, 129, 0.25);
+    }
+    .avatar-circle.vip {
+      background: linear-gradient(135deg, #451a03, #78350f);
+      color: #fde047;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+    }
+
+    .chat-item-info { flex: 1; min-width: 0; }
+    .chat-item-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+    .chat-item-name { font-size: 14.5px; font-weight: 600; color: var(--text-primary); }
+    .chat-item-time { font-size: 11px; color: var(--text-muted); font-family: 'JetBrains Mono', monospace; }
+    .chat-item-preview { font-size: 12.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* ================= RUANG CHAT ================= */
+    #chatRoomView {
+      display: none;
+      flex-direction: column;
+      height: 100dvh;
+      background: var(--bg-base);
+    }
+
+    .room-header {
+      background: var(--bg-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 11px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border-subtle);
+      gap: 8px;
+    }
+
+    .room-left { display: flex; align-items: center; gap: 10px; }
+    .back-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      font-size: 16px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .quota-badge {
+      background: rgba(16, 185, 129, 0.12);
+Use code with caution.
+border: 1px solid rgba(16, 185, 129, 0.35);
+color: var(--accent-emerald);
+padding: 4px 10px;
+border-radius: 999px;
+font-family: 'JetBrains Mono', monospace;
+font-size: 11px;
+font-weight: 700;
+}
+#chatBox {
+flex: 1;
+overflow-y: auto;
+padding: 14px;
+display: flex;
+flex-direction: column;
+gap: 10px;
+background: radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.05), transparent 55%), var(--bg-base);
+}
+.e2e-notice {
+align-self: center;
+background: rgba(245, 158, 11, 0.08);
+border: 1px solid rgba(245, 158, 11, 0.2);
+color: #fcd34d;
+font-size: 11px;
+line-height: 1.45;
+padding: 8px 12px;
+border-radius: 10px;
+text-align: center;
+max-width: 92%;
+margin-bottom: 6px;
+}
+.msg-row { display: flex; flex-direction: column; max-width: 82%; user-select: none; }
+.msg-row.user { align-self: flex-end; }
+.msg-row.other { align-self: flex-start; }
+.msg-row.error { align-self: center; max-width: 90%; }
+.bubble {
+padding: 10px 13px 7px 13px;
+border-radius: 16px;
+font-size: 14px;
+line-height: 1.45;
+word-wrap: break-word;
+white-space: pre-wrap;
+}
+.msg-row.user .bubble {
+background: linear-gradient(135deg, #059669, #047857);
+color: #ffffff;
+border-bottom-right-radius: 4px;
+box-shadow: 0 4px 14px rgba(5, 150, 105, 0.2);
+}
+.msg-row.other .bubble {
+background: var(--bg-card);
+color: var(--text-primary);
+border: 1px solid var(--border-subtle);
+border-bottom-left-radius: 4px;
+}
+.msg-row.error .bubble {
+background: rgba(127, 29, 29, 0.4);
+border: 1px solid rgba(239, 68, 68, 0.4);
+color: #fca5a5;
+font-size: 12px;
+text-align: center;
+}
+.msg-meta {
+display: flex;
+justify-content: flex-end;
+align-items: center;
+gap: 4px;
+font-size: 10px;
+color: rgba(255, 255, 255, 0.65);
+margin-top: 4px;
+}
+.msg-row.other .msg-meta { color: var(--text-muted); }
+/* Footer Input */
+.footer {
+background: var(--bg-surface);
+padding: 10px 12px;
+border-top: 1px solid var(--border-subtle);
+}
+.turnstile-wrap { display: flex; justify-content: center; margin-bottom: 6px; min-height: 65px; }
+.input-row { display: flex; gap: 8px; align-items: flex-end; }
+textarea {
+flex: 1;
+background: var(--bg-card);
+border: 1px solid var(--border-subtle);
+color: var(--text-primary);
+border-radius: 20px;
+padding: 10px 16px;
+font-size: 14px;
+resize: none;
+height: 44px;
+max-height: 100px;
+outline: none;
+}
+textarea:focus { border-color: rgba(16, 185, 129, 0.5); }
+button#sendBtn {
+background: linear-gradient(135deg, #10b981, #059669);
+color: #022c22;
+border: none;
+border-radius: 50%;
+width: 44px;
+height: 44px;
+font-weight: 700;
+font-size: 16px;
+cursor: pointer;
+flex-shrink: 0;
+box-shadow: 0 4px 12px rgba(16, 185, 129, 0.25);
+}
+button#sendBtn:disabled { background: #1e293b; color: #475569; box-shadow: none; cursor: not-allowed; }
+/* ================= MODAL CUSTOM (TAMBAH ID & AKSI PESAN) ================= */
+.modal-backdrop {
+display: none;
+position: fixed;
+inset: 0;
+background: rgba(0, 0, 0, 0.75);
+backdrop-filter: blur(6px);
+justify-content: center;
+align-items: center;
+z-index: 100;
+padding: 20px;
+}
+.modal-box {
+background: var(--bg-card);
+border: 1px solid var(--border-subtle);
+border-radius: 18px;
+width: 100%;
+max-width: 310px;
+padding: 18px;
+box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
+}
+.modal-box h3 { font-size: 16px; margin-bottom: 6px; color: var(--text-primary); }
+.modal-box p { font-size: 12px; color: var(--text-secondary); margin-bottom: 14px; line-height: 1.4; }
+.modal-input {
+width: 100%;
+background: var(--bg-base);
+border: 1px solid var(--border-subtle);
+color: var(--text-primary);
+padding: 11px 12px;
+border-radius: 10px;
+font-family: 'JetBrains Mono', monospace;
+font-size: 15px;
+margin-bottom: 14px;
+outline: none;
+}
+.modal-input:focus { border-color: var(--accent-emerald); }
+.modal-btns { display: flex; gap: 8px; justify-content: flex-end; }
+.menu-list button {
+width: 100%;
+padding: 13px 10px;
+background: none;
+border: none;
+border-bottom: 1px solid var(--border-subtle);
+color: var(--text-primary);
+font-size: 14px;
+text-align: left;
+cursor: pointer;
+}
+.menu-list button:last-child { border-bottom: none; color: var(--text-secondary); text-align: center; }
+.menu-list button.danger { color: #f87171; }
+
+
+Notifikasi
+AetherVault Messenger
+Komunikasi AI & pesan pribadi berbasis ID Nomor dengan brankas penyimpanan terenkripsi lokal di perangkat Anda.
+AES-256-GCM
+Riwayat chat dikunci & disimpan lokal di HP Anda.
+
+
+Zero-Cloud Log
+Server tidak menyimpan isi percakapan pribadi.
+
+
+Google Verified
+Autentikasi resmi anti-akun palsu.
+
+
+Anti-Bot Shield
+Dilindungi Cloudflare Turnstile & WAF.
+
+End-to-Device Encrypted Vault v3.0
+
+AetherVault
+Member
+
+ID: Memuat...
+
+
++ Tambah ID
+Keluar
+
+Brankas Lokal Terenkripsi Aktif
+AES-256
+←
+
+Asisten AI
+online • enkripsi lokal aktif
+
+
+
+Bersihkan
+15/15
+
+➤
+
+
+
+Hubungkan ID Nomor
+Masukkan ID tujuan (1 = Owner, 2 = Tangan Kanan, 3 = Tangan Kiri, atau 8 digit ID Member).
+Batal
+Hubungkan
+
+
+Edit Pesan
+Hapus untuk Saya
+Hapus untuk Semua (2 Arah)
+Batal
+
+// ================= KONFIGURASI =================
+const WORKER_URL = "workers.dev";
+const APP_TOKEN = "rahasia_apk_998877";
+const TURNSTILE_SITE_KEY = "GANTI_SITE_KEY_TURNSTILE_KAMU";
+const GOOGLE_CLIENT_ID = "GANTI_CLIENT_ID_GOOGLE_googleusercontent.com";
+// ===============================================
+let googleIdToken = localStorage.getItem("g_id_token") || "";
+let currentUid = "";
+let myNumberId = "";
+let cryptoKey = null;
+let cfToken = "";
+let widgetId = null;
+let activeChatId = "";
+let aiLimit = 15;
+let aiSisa = 15;
+let syncTimer = null;
+let selectedMsgForAction = null;
+const loginScreen = document.getElementById("loginScreen");
+const mainApp = document.getElementById("mainApp");
+const contactListView = document.getElementById("contactListView");
+const chatRoomView = document.getElementById("chatRoomView");
+const contactsContainer = document.getElementById("contactsContainer");
+const chatBox = document.getElementById("chatBox");
+const msgInput = document.getElementById("msgInput");
+const sendBtn = document.getElementById("sendBtn");
+const addIdModal = document.getElementById("addIdModal");
+const targetIdInput = document.getElementById("targetIdInput");
+const msgActionModal = document.getElementById("msgActionModal");
+const toastBox = document.getElementById("toastBox");
+function showToast(msg, isError = false) {
+toastBox.textContent = msg;
+toastBox.className = isError ? "show err" : "show";
+setTimeout(() => { toastBox.className = ""; }, 2600);
+}
+function parseJwt(token) {
+try { return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch (e) { return null; }
+}
+function getTimeNow() {
+const d = new Date();
+return d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
+}
+function genMsgId() {
+return "m_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+// ================= ENKRIPSI LOKAL AES-256-GCM =================
+async function deriveUserCryptoKey(uid) {
+const enc = new TextEncoder();
+const mat = await crypto.subtle.importKey("raw", enc.encode(uid + "AETHER_VAULT_2026"), { name: "PBKDF2" }, false, ["deriveKey"]);
+return crypto.subtle.deriveKey(
+{ name: "PBKDF2", salt: enc.encode("SALT" + uid), iterations: 100000, hash: "SHA-256" },
+mat, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+);
+}
+async function encryptObj(obj) {
+const iv = crypto.getRandomValues(new Uint8Array(12));
+const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, new TextEncoder().encode(JSON.stringify(obj)));
+return { iv: Array.from(iv), data: Array.from(new Uint8Array(data)) };
+}
+async function decryptObj(rec) {
+const dec = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(rec.iv) }, cryptoKey, new Uint8Array(rec.data));
+return JSON.parse(new TextDecoder().decode(dec));
+}
+// ================= INDEXEDDB TERISOLASI PER AKUN =================
+function openVaultDB(uid) {
+return new Promise((resolve, reject) => {
+const req = indexedDB.open(AETHER_VAULT_${uid}, 1);
+req.onupgradeneeded = (e) => {
+const db = e.target.result;
+if (!db.objectStoreNames.contains("chats")) db.createObjectStore("chats", { keyPath: "msgId" });
+if (!db.objectStoreNames.contains("contacts")) db.createObjectStore("contacts", { keyPath: "contactId" });
+};
+req.onsuccess = () => resolve(req.result);
+req.onerror = () => reject(req.error);
+});
+}
+async function putChatLocal(contactId, msgObj) {
+const db = await openVaultDB(currentUid);
+const enc = await encryptObj(msgObj);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readwrite");
+tx.objectStore("chats").put({ msgId: msgObj.msgId, contactId, ts: msgObj.ts || Date.now(), ...enc });
+tx.oncomplete = () => resolve();
+});
+}
+async function deleteChatLocalById(msgId) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readwrite");
+tx.objectStore("chats").delete(msgId);
+tx.oncomplete = () => resolve();
+});
+}
+async function getChatsByContact(contactId) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readonly");
+const req = tx.objectStore("chats").getAll();
+req.onsuccess = async () => {
+const list = [];
+const sorted = (req.result || []).filter(i => i.contactId === contactId).sort((a, b) => (a.ts || 0) - (b.ts || 0));
+for (const item of sorted) {
+try { list.push(await decryptObj(item)); } catch (e) {}
+}
+resolve(list);
+};
+});
+}
+async function clearChatsByContact(contactId) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readwrite");
+const store = tx.objectStore("chats");
+const req = store.openCursor();
+req.onsuccess = (e) => {
+const cursor = e.target.result;
+if (cursor) {
+if (cursor.value.contactId === contactId) cursor.delete();
+cursor.continue();
+} else {
+resolve();
+}
+};
+});
+}
+async function saveContactId(contactId, lastText, lastTime) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("contacts", "readwrite");
+tx.objectStore("contacts").put({ contactId, lastText, lastTime });
+tx.oncomplete = () => resolve();
+});
+}
+async function getAllContacts() {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("contacts", "readonly");
+const req = tx.objectStore("contacts").getAll();
+req.onsuccess = () => resolve(req.result || []);
+});
+}
+// ================= LOGIN & INISIALISASI =================
+window.onload = function () {
+if (window.google) {
+google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: handleGoogleLogin });
+google.accounts.id.renderButton(document.getElementById("googleBtnContainer"), {
+theme: "filled_black", size: "large", shape: "pill", text: "continue_with"
+});
+}
+if (googleIdToken) {
+const payload = parseJwt(googleIdToken);
+if (payload && payload.exp * 1000 > Date.now()) startApp(payload);
+else logout();
+}
+};
+function handleGoogleLogin(res) {
+googleIdToken = res.credential;
+localStorage.setItem("g_id_token", googleIdToken);
+const payload = parseJwt(googleIdToken);
+if (payload) startApp(payload);
+}
+async function startApp(profile) {
+currentUid = profile.sub;
+cryptoKey = await deriveUserCryptoKey(currentUid);
+loginScreen.style.display = "none";
+mainApp.style.display = "flex";
+if (window.turnstile && widgetId === null) {
+widgetId = turnstile.render("#cf-turnstile", {
+sitekey: TURNSTILE_SITE_KEY,
+theme: "dark",
+callback: (token) => { cfToken = token; updateSendBtnState(); },
+"expired-callback": () => { cfToken = ""; updateSendBtnState(); turnstile.reset(widgetId); }
+});
+}
+await syncWithServer();
+await renderContactList();
+if (syncTimer) clearInterval(syncTimer);
+syncTimer = setInterval(async () => {
+if (currentUid && googleIdToken) await syncWithServer();
+}, 5000);
+}
+async function syncWithServer() {
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "sync" })
+});
+if (res.status === 401) { logout(); return; }
+const data = await res.json();
+if (!res.ok) return;
+myNumberId = data.myNumberId;
+aiLimit = data.limit || 15;
+aiSisa = data.sisa ?? 15;
+document.getElementById("myIdDisplay").textContent = ID: ${myNumberId} • Salin;
+const roleBadge = document.getElementById("roleBadge");
+roleBadge.textContent = data.roleLabel || "Member";
+roleBadge.className = role-tag ${data.role || "MEMBER"};
+document.getElementById("quotaBadge").textContent = ${aiSisa}/${aiLimit};
+if (Array.isArray(data.incoming) && data.incoming.length > 0) {
+for (const msg of data.incoming) {
+const senderId = msg.fromId;
+const t = msg.time || getTimeNow();
+const mId = msg.msgId || genMsgId();
+if (msg.p2pType === "delete" && msg.msgId) {
+await deleteChatLocalById(msg.msgId);
+} else if (msg.p2pType === "edit" && msg.msgId) {
+await putChatLocal(senderId, { msgId: mId, sender: "other", text: msg.text + " (diedit)", time: t, ts: Date.now() });
+} else {
+await saveContactId(senderId, msg.text, t);
+await putChatLocal(senderId, { msgId: mId, sender: "other", text: msg.text, time: t, ts: Date.now() });
+}
+if (activeChatId === senderId) {
+await reloadRoomMessages(senderId);
+}
+}
+await renderContactList();
+}
+} catch (e) {}
+}
+document.getElementById("copyMyIdBtn").addEventListener("click", () => {
+if (myNumberId) {
+navigator.clipboard?.writeText(myNumberId);
+showToast("ID Nomor tersalin: " + myNumberId);
+}
+});
+// Modal Tambah Kontak ID
+document.getElementById("addContactBtn").addEventListener("click", () => {
+targetIdInput.value = "";
+addIdModal.style.display = "flex";
+setTimeout(() => targetIdInput.focus(), 100);
+});
+document.getElementById("cancelAddIdBtn").addEventListener("click", () => {
+addIdModal.style.display = "none";
+});
+document.getElementById("confirmAddIdBtn").addEventListener("click", async () => {
+const cleanId = targetIdInput.value.replace(/\D/g, "");
+if (!cleanId) {
+showToast("Masukkan angka ID yang valid", true);
+return;
+}
+const btn = document.getElementById("confirmAddIdBtn");
+btn.disabled = true;
+btn.textContent = "Memeriksa...";
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "check_id", targetId: cleanId })
+});
+const data = await res.json();
+if (!res.ok || data.error) {
+showToast(data.error || "ID tidak terdaftar", true);
+return;
+}
+addIdModal.style.display = "none";
+await saveContactId(data.targetId, "Terhubung • Ketuk untuk mulai chat", getTimeNow());
+await renderContactList();
+openChatRoom(data.targetId);
+} catch (e) {
+showToast("Gagal memeriksa ID", true);
+} finally {
+btn.disabled = false;
+btn.textContent = "Hubungkan";
+}
+});
+async function renderContactList() {
+const contacts = await getAllContacts();
+contactsContainer.innerHTML = "";
+const aiDiv = document.createElement("div");
+aiDiv.className = "chat-item";
+aiDiv.innerHTML =  <div class="avatar-circle ai">AI</div> <div class="chat-item-info"> <div class="chat-item-top"> <span class="chat-item-name">Asisten AI</span> <span class="chat-item-time">${aiSisa}/${aiLimit}</span> </div> <div class="chat-item-preview">Asisten cerdas pribadi • Brankas lokal terenkripsi</div> </div>;
+aiDiv.onclick = () => openChatRoom("AI_BOT");
+contactsContainer.appendChild(aiDiv);
+for (const c of contacts) {
+const isVip = ["1", "2", "3"].includes(c.contactId);
+const div = document.createElement("div");
+div.className = "chat-item";
+div.innerHTML =  <div class="avatar-circle ${isVip ? "vip" : ""}">${isVip ? "ID " + c.contactId : "#"}</div> <div class="chat-item-info"> <div class="chat-item-top"> <span class="chat-item-name">ID: ${c.contactId}</span> <span class="chat-item-time">${c.lastTime || ""}</span> </div> <div class="chat-item-preview">${c.lastText || ""}</div> </div>;
+div.onclick = () => openChatRoom(c.contactId);
+contactsContainer.appendChild(div);
+}
+}
+async function reloadRoomMessages(contactId) {
+chatBox.innerHTML = "";
+const isAI = contactId === "AI_BOT";
+const notice = document.createElement("div");
+notice.className = "e2e-notice";
+notice.textContent = isAI
+? "Percakapan AI ini dienkripsi AES-256-GCM dan hanya disimpan di memori perangkat Anda."
+: Pesan ke ID ${contactId} dikirim lewat relay sementara dan langsung dihapus dari server setelah diterima.;
+chatBox.appendChild(notice);
+const history = await getChatsByContact(contactId);
+history.forEach(m => appendBubble(m));
+}
+async function openChatRoom(contactId) {
+activeChatId = contactId;
+contactListView.style.display = "none";
+chatRoomView.style.display = "flex";
+const isAI = contactId === "AI_BOT";
+document.getElementById("roomTitle").textContent = isAI ? "Asisten AI" : ID: ${contactId};
+document.getElementById("roomSub").textContent = isAI ? "online • AES-256 local vault" : "jalur pribadi ID • tekan tahan pesan untuk opsi";
+document.getElementById("quotaBadge").style.display = isAI ? "block" : "none";
+document.getElementById("turnstileBox").style.display = isAI ? "flex" : "none";
+await reloadRoomMessages(contactId);
+updateSendBtnState();
+}
+document.getElementById("backBtn").addEventListener("click", async () => {
+activeChatId = "";
+chatRoomView.style.display = "none";
+contactListView.style.display = "block";
+await renderContactList();
+});
+document.getElementById("clearChatBtn").addEventListener("click", async () => {
+if (!activeChatId) return;
+await clearChatsByContact(activeChatId);
+await reloadRoomMessages(activeChatId);
+showToast("Riwayat lokal dibersihkan");
+});
+function updateSendBtnState() {
+if (activeChatId === "AI_BOT") {
+sendBtn.disabled = !cfToken || aiSisa <= 0;
+} else {
+sendBtn.disabled = false;
+}
+}
+function appendBubble(msgObj) {
+const { msgId, sender, text, time } = msgObj;
+const row = document.createElement("div");
+row.className = msg-row ${sender};
+const bubble = document.createElement("div");
+bubble.className = "bubble";
+bubble.textContent = text;
+if (sender === "user" || sender === "other") {
+const meta = document.createElement("div");
+meta.className = "msg-meta";
+const ticks = sender === "user" ? ' ✓✓' : "";
+meta.innerHTML = <span>${time || ""}</span>${ticks};
+bubble.appendChild(meta);
+}
+if (sender === "user" && msgId) {
+let pressTimer = null;
+const openMenu = () => {
+selectedMsgForAction = msgObj;
+document.getElementById("optDelAll").style.display = activeChatId === "AI_BOT" ? "none" : "block";
+msgActionModal.style.display = "flex";
+};
+row.addEventListener("touchstart", () => { pressTimer = setTimeout(openMenu, 500); }, { passive: true });
+row.addEventListener("touchend", () => clearTimeout(pressTimer));
+row.addEventListener("contextmenu", (e) => { e.preventDefault(); openMenu(); });
+}
+row.appendChild(bubble);
+chatBox.appendChild(row);
+chatBox.scrollTop = chatBox.scrollHeight;
+return row;
+}
+document.getElementById("optCancel").onclick = () => { msgActionModal.style.display = "none"; };
+document.getElementById("optEditMsg").onclick = async () => {
+msgActionModal.style.display = "none";
+if (!selectedMsgForAction) return;
+const newText = prompt("Edit pesan:", selectedMsgForAction.text.replace(" (diedit)", ""));
+if (!newText || !newText.trim()) return;
+const updated = { ...selectedMsgForAction, text: newText.trim() + " (diedit)" };
+await putChatLocal(activeChatId, updated);
+await reloadRoomMessages(activeChatId);
+if (activeChatId !== "AI_BOT") {
+await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "send_p2p", p2pType: "edit", msgId: updated.msgId, targetId: activeChatId, message: newText.trim(), time: updated.time })
+});
+}
+};
+document.getElementById("optDelMe").onclick = async () => {
+msgActionModal.style.display = "none";
+if (!selectedMsgForAction) return;
+await deleteChatLocalById(selectedMsgForAction.msgId);
+await reloadRoomMessages(activeChatId);
+};
+document.getElementById("optDelAll").onclick = async () => {
+msgActionModal.style.display = "none";
+if (!selectedMsgForAction || activeChatId === "AI_BOT") return;
+await deleteChatLocalById(selectedMsgForAction.msgId);
+await reloadRoomMessages(activeChatId);
+await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "send_p2p", p2pType: "delete", msgId: selectedMsgForAction.msgId, targetId: activeChatId })
+});
+};
+async function sendMessage() {
+const text = msgInput.value.trim();
+if (!text || sendBtn.disabled || !activeChatId) return;
+const t = getTimeNow();
+const msgId = genMsgId();
+const userMsgObj = { msgId, sender: "user", text, time: t, ts: Date.now() };
+msgInput.value = "";
+appendBubble(userMsgObj);
+await putChatLocal(activeChatId, userMsgObj);
+if (activeChatId !== "AI_BOT") {
+await saveContactId(activeChatId, "Anda: " + text, t);
+await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "send_p2p", p2pType: "new", msgId, targetId: activeChatId, message: text, time: t })
+});
+return;
+}
+const tokenToSend = cfToken;
+cfToken = "";
+sendBtn.disabled = true;
+const prevChats = await getChatsByContact("AI_BOT");
+const context = prevChats.slice(-5, -1).map(m => ({ role: m.sender === "user" ? "user" : "ai", text: m.text }));
+const loading = appendBubble({ msgId: "loading", sender: "other", text: "Menyusun jawaban...", time: "" });
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "chat", message: text, context, cfToken: tokenToSend })
+});
+const data = await res.json();
+loading.remove();
+if (data.sisa !== undefined) {
+aiSisa = data.sisa;
+document.getElementById("quotaBadge").textContent = ${aiSisa}/${aiLimit};
+}
+if (!res.ok || data.error) {
+appendBubble({ msgId: genMsgId(), sender: "error", text: data.error || "Gagal memproses pesan.", time: t });
+} else {
+const rt = getTimeNow();
+const aiMsgObj = { msgId: genMsgId(), sender: "other", text: data.reply, time: rt, ts: Date.now() };
+appendBubble(aiMsgObj);
+await putChatLocal("AI_BOT", aiMsgObj);
+}
+} catch (e) {
+loading.remove();
+appendBubble({ msgId: genMsgId(), sender: "error", text: "Gagal terhubung ke server.", time: t });
+} finally {
+if (window.turnstile && widgetId !== null) turnstile.reset(widgetId);
+updateSendBtnState();
+}
+}
+sendBtn.addEventListener("click", sendMessage);
+msgInput.addEventListener("keydown", (e) => {
+if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+});
+function logout() {
+if (syncTimer) clearInterval(syncTimer);
+localStorage.removeItem("g_id_token");
+googleIdToken = "";
+currentUid = "";
+mainApp.style.display = "none";
+loginScreen.style.display = "flex";
+}
+document.getElementById("logoutBtn").addEventListener("click", logout);
+
+
+
+### Checklist Agar APK Terlihat Resmi di HP Pengguna
+* **Ikon & Splash Screen:** Pasang ikon vektor tajam dengan latar gelap `#070b0e` dan aksen hijau zamrud `#10b981` serta tema status bar Android berwarna `#070b0e` agar menyatu mulus dengan header aplikasi tanpa garis putih.
+* **Nama Paket Profesional:** Gunakan nama paket unik (misal `com.aethervault.securechat`) dan aktifkan R8/ProGuard saat compile APK rilis.
+
+<FollowUp>
+Kalau kamu mau, beri tahu:
+* **Apakah kamu juga ingin menambahkan fitur Export/Backup Brankas Chat ke file terenkripsi (`.vault`)** agar pengguna bisa memindahkan riwayat chat saat ganti HP
+* **Bagian mana** saat deploy ke Cloudflare Pages atau compile APK yang butuh panduan teknis
+
+Aku siap bantu siapkan langsung.
+</FollowUp>
+Try without personalization

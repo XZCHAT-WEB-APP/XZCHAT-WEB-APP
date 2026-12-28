@@ -1,0 +1,727 @@
+
+Arsitektur Hak Akses Tim (100% Terkunci di Server)
+
+• OWNER (Pemilik Utama): Kuota khusus lebih besar (misal 100 pesan/hari), bebas cooldown, dan bisa memakai perintah admin di chat (misal ketik /cek untuk melihat total pemakaian seluruh server hari ini).
+• TANGAN_KANAN (Wakil / Admin Utama): Kuota khusus (misal 50 pesan/hari), bebas cooldown.
+• TANGAN_KIRI (Moderator / Staf Inti): Kuota khusus (misal 30 pesan/hari), bebas cooldown.
+• MEMBER (30 User Biasa): Kuota standar 15 pesan/hari, terkena jeda anti-spam, dan tidak punya akses perintah tim.
+• (Opsional Mode Privat): Jika aplikasi ini khusus untuk tim saja (orang luar dilarang masuk), kamu tinggal ubah 1 baris pengaturan di worker.js menjadi TEAM_ONLY_MODE = true, maka semua email di luar daftar tim langsung ditolak saat login.
+
+Langkah 1: Tambahkan Daftar Email Tim di Cloudflare Workers Secrets
+
+Buka Worker kamu di dashboard Cloudflare Workers > Settings > Variables and Secrets, lalu tambahkan 3 Secret baru (pisah dengan koma jika lebih dari satu email):
+1. OWNER_EMAILS (Secret) — Isi email Google Owner (contoh: bosutama@gmail.com)
+2. TANGAN_KANAN_EMAILS (Secret) — Isi email Google Tangan Kanan (contoh: kanan1@gmail.com,kanan2@gmail.com)
+3. TANGAN_KIRI_EMAILS (Secret) — Isi email Google Tangan Kiri (contoh: kiri1@gmail.com)
+
+Bagian 1: Kode Server Lengkap (worker.js dengan Proteksi Role Tim)
+
+Salin kode lengkap ini untuk menggantikan isi worker.js kamu. Perhatikan bahwa seluruh pengecekan email tim dan kuota berlangsung aman di server Cloudflare:
+javascript
+export default {
+  async fetch(request, env) {
+    const allowedOrigin = env.ALLOWED_ORIGIN || "*";
+    const corsHeaders = {
+      "Access-Control-Allow-Origin": allowedOrigin,
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, X-App-Token, Authorization",
+    };
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: corsHeaders });
+    }
+
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405, headers: corsHeaders });
+    }
+
+    try {
+      // 1. CEK ORIGIN & TOKEN APLIKASI
+      const origin = request.headers.get("Origin") || "";
+      if (allowedOrigin !== "*" && origin !== allowedOrigin) {
+        return jsonRes({ error: "Akses ditolak: Sumber aplikasi tidak sah." }, 403, corsHeaders);
+      }
+
+      const clientToken = request.headers.get("X-App-Token") || "";
+      if (env.APP_SECRET && clientToken !== env.APP_SECRET) {
+        return jsonRes({ error: "Akses ditolak: Token aplikasi tidak valid." }), 403, corsHeaders);
+      }
+
+      // 2. VERIFIKASI LOGIN GOOGLE
+      const authHeader = request.headers.get("Authorization") || "";
+      const googleIdToken = authHeader.replace("Bearer ", "").trim();
+      if (!googleIdToken) {
+        return jsonRes({ error: "Silakan login dengan akun Google terlebih dahulu." }, 401, corsHeaders);
+      }
+
+      const googleVerifyRes = await fetch(`https://googleapis.com{encodeURIComponent(googleIdToken)}`);
+      const googleUser = await googleVerifyRes.json();
+
+      if (!googleVerifyRes.ok || !googleUser.sub || !googleUser.email_verified || (env.GOOGLE_CLIENT_ID && googleUser.aud !== env.GOOGLE_CLIENT_ID)) {
+        return jsonRes({ error: "Sesi Login Google tidak valid atau email belum terverifikasi." }, 401, corsHeaders);
+      }
+
+      const uid = googleUser.sub;
+      const userEmail = (googleUser.email || "").toLowerCase().trim();
+      const userName = googleUser.name || "Pengguna";
+
+      // 3. PENENTUAN ROLE TIM SECARA RAHASIA DI SERVER (Tidak pernah bocor di APK)
+      const parseList = (str) => (str || "").split(",").map(e => e.toLowerCase().trim()).filter(Boolean);
+      const ownerList = parseList(env.OWNER_EMAILS);
+      const kananList = parseList(env.TANGAN_KANAN_EMAILS);
+      const kiriList = parseList(env.TANGAN_KIRI_EMAILS);
+
+      let role = "MEMBER";
+      let roleLabel = "Member";
+      let dailyLimit = 15; // Kuota standar 30 user biasa
+
+      if (ownerList.includes(userEmail)) {
+        role = "OWNER";
+        roleLabel = "Owner";
+        dailyLimit = 100;
+      } else if (kananList.includes(userEmail)) {
+        role = "TANGAN_KANAN";
+        roleLabel = "Tangan Kanan";
+        dailyLimit = 50;
+      } else if (kiriList.includes(userEmail)) {
+        role = "TANGAN_KIRI";
+        roleLabel = "Tangan Kiri";
+        dailyLimit = 30;
+      }
+
+      // Ubah ke true jika APK HANYA boleh diakses oleh Owner, Tangan Kanan, dan Tangan Kiri
+      const TEAM_ONLY_MODE = false;
+      if (TEAM_ONLY_MODE && role === "MEMBER") {
+        return jsonRes({ error: "Akses terbatas: Akun Google kamu tidak terdaftar dalam tim." }, 403, corsHeaders);
+      }
+
+      const body = await request.json();
+      const action = body.action || "chat";
+      const today = new Date().toISOString().slice(0, 10);
+
+      const quotaKey = `quota_g_${uid}_${today}`;
+      const globalStatKey = `stat_total_${today}`;
+      const profileKey = `profile_g_${uid}`;
+      const historyKey = `history_g_${uid}`;
+
+      let usedCount = env.LIMIT_KV ? parseInt((await env.LIMIT_KV.get(quotaKey)) || "0", 10) : 0;
+
+      // ACTION A: SINKRONISASI DATA, ROLE & CACHE SAAT BUKA APK
+      if (action === "sync") {
+        let history = [];
+        if (env.LIMIT_KV) {
+          await env.LIMIT_KV.put(profileKey, JSON.stringify({
+            uid, email: userEmail, name: userName, role, lastLogin: new Date().toISOString()
+          }));
+          const rawHistory = await env.LIMIT_KV.get(historyKey);
+          if (rawHistory) history = JSON.parse(rawHistory);
+        }
+        return jsonRes({
+          sisa: Math.max(0, dailyLimit - usedCount),
+          limit: dailyLimit,
+          role,
+          roleLabel,
+          history,
+          user: { name: userName, email: userEmail }
+        }, 200, corsHeaders);
+      }
+
+      // ACTION B: HAPUS CACHE RIWAYAT CHAT
+      if (action === "clear") {
+        if (env.LIMIT_KV) await env.LIMIT_KV.delete(historyKey);
+        return jsonRes({ ok: true, sisa: Math.max(0, dailyLimit - usedCount), limit: dailyLimit }, 200, corsHeaders);
+      }
+
+      // ACTION C: KIRIM PESAN CHAT AI
+      const userMessage = (body.message || "").trim();
+      const turnstileToken = body.cfToken || "";
+      const clientIp = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
+
+      // 4. PERINTAH KHUSUS TIM INTI (OWNER / TANGAN KANAN / TANGAN KIRI)
+      if (userMessage === "/status" && role !== "MEMBER") {
+        const totalToday = env.LIMIT_KV ? parseInt((await env.LIMIT_KV.get(globalStatKey)) || "0", 10) : 0;
+        return jsonRes({
+          reply: `[PANEL TIM - ${roleLabel.toUpperCase()}]\n• Email: ${userEmail}\n• Kuota Kamu: ${usedCount}/${dailyLimit} pesan\n• Total Pemakaian Server Hari Ini: ${totalToday} pesan\n• Status 2 API Key: Aktif`,
+          sisa: Math.max(0, dailyLimit - usedCount),
+          limit: dailyLimit
+        }, 200, corsHeaders);
+      }
+
+      // 5. VERIFIKASI CLOUDFLARE TURNSTILE (ANTI-BOT UNTUK SEMUA ROLE)
+      if (env.TURNSTILE_SECRET_KEY) {
+        if (!turnstileToken) {
+          return jsonRes({ error: "Verifikasi anti-bot (CAPTCHA) belum selesai." }, 400, corsHeaders);
+        }
+
+        const verifyForm = new FormData();
+        verifyForm.append("secret", env.TURNSTILE_SECRET_KEY);
+        verifyForm.append("response", turnstileToken);
+        verifyForm.append("remoteip", clientIp);
+
+        const tsRes = await fetch("https://cloudflare.com", {
+          method: "POST",
+          body: verifyForm
+        });
+        const tsOutcome = await tsRes.json();
+
+        if (!tsOutcome.success) {
+          return jsonRes({ error: "Verifikasi anti-bot gagal. Silakan coba lagi." }, 403, corsHeaders);
+        }
+      }
+
+      const maxChars = role === "MEMBER" ? 600 : 1500; // Tim inti bisa kirim teks lebih panjang
+      if (!userMessage || userMessage.length > maxChars) {
+        return jsonRes({ error: `Pesan kosong atau melebihi batas ${maxChars} karakter.` }, 400, corsHeaders);
+      }
+
+      // 6. CEK KUOTA HARIAN SESUAI ROLE
+      if (usedCount >= dailyLimit) {
+        return jsonRes({
+          error: `Kuota harianmu habis (${dailyLimit}/${dailyLimit}). Reset otomatis besok!`,
+          sisa: 0,
+          limit: dailyLimit
+        }, 429, corsHeaders);
+      }
+
+      // Ambil cache 4 pesan terakhir
+      let history = [];
+      if (env.LIMIT_KV) {
+        const rawHistory = await env.LIMIT_KV.get(historyKey);
+        if (rawHistory) history = JSON.parse(rawHistory);
+      }
+      const recentContext = history.slice(-4).map(item => ({
+        role: item.role === "user" ? "user" : "model",
+        parts: [{ text: item.text }]
+      }));
+
+      // 7. ROTASI & FAILOVER 2 API KEY GEMINI
+      const apiKeys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
+      if (apiKeys.length === 0) {
+        return jsonRes({ error: "API Key belum diatur di server." }, 500, corsHeaders);
+      }
+      if (apiKeys.length > 1 && Math.random() < 0.5) apiKeys.reverse();
+
+      const geminiUrl = "https://googleapis.com";
+      const payload = JSON.stringify({
+        systemInstruction: {
+          parts: [{
+            text: `Kamu adalah asisten AI mobile untuk ${userName} (Peran: ${roleLabel}). Jawab singkat, jelas, ramah, dan langsung ke inti maksimal 3-4 kalimat agar hemat kuota.`
+          }]
+        },
+        contents: [
+          ...recentContext,
+          { role: "user", parts: [{ text: userMessage }] }
+        ],
+        generationConfig: {
+          maxOutputTokens: role === "MEMBER" ? 350 : 600,
+          temperature: 0.7
+        }
+      });
+
+      let geminiRes = null;
+      let data = null;
+
+      for (const key of apiKeys) {
+        geminiRes = await fetch(geminiUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": key
+          },
+          body: payload
+        });
+        data = await geminiRes.json();
+        if (geminiRes.ok) break;
+      }
+
+      if (!geminiRes || !geminiRes.ok) {
+        return jsonRes({
+          error: "Server AI sedang sibuk, coba beberapa detik lagi.",
+          sisa: Math.max(0, dailyLimit - usedCount),
+          limit: dailyLimit
+        }, 502, corsHeaders);
+      }
+
+      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, tidak ada jawaban.";
+
+      // 8. SIMPAN KUOTA, STATISTIK GLOBAL & CACHE RIWAYAT CHAT KE KV
+      const sisaBaru = Math.max(0, dailyLimit - (usedCount + 1));
+      if (env.LIMIT_KV) {
+        const updatedHistory = [
+          ...history,
+          { role: "user", text: userMessage },
+          { role: "ai", text: reply }
+        ].slice(-20);
+
+        const totalPrev = parseInt((await env.LIMIT_KV.get(globalStatKey)) || "0", 10);
+
+        await Promise.all([
+          env.LIMIT_KV.put(quotaKey, String(usedCount + 1), { expirationTtl: 86400 }),
+          env.LIMIT_KV.put(globalStatKey, String(totalPrev + 1), { expirationTtl: 86400 }),
+          env.LIMIT_KV.put(historyKey, JSON.stringify(updatedHistory), { expirationTtl: 604800 })
+        ]);
+      }
+
+      return jsonRes({ reply, sisa: sisaBaru, limit: dailyLimit, role, roleLabel }, 200, corsHeaders);
+
+    } catch (err) {
+      return jsonRes({ error: "Terjadi kesalahan koneksi server." }, 500, corsHeaders);
+    }
+  }
+};
+
+function jsonRes(obj, status, corsHeaders) {
+Use code with caution.
+return new Response(JSON.stringify(obj), {
+status,
+headers: { ...corsHeaders, "Content-Type": "application/json" }
+});
+}
+
+---
+
+### Bagian 2: Kode Full Aplikasi (`index.html` dengan Badge Role Tim Otomatis)
+Simpan kode ini sebagai **`index.html`**. Jika yang login adalah **Owner**, **Tangan Kanan**, atau **Tangan Kiri**, lencana jabatan dan limit kuota khusus mereka otomatis muncul di header tanpa mengekspos email tim lain.
+
+```html
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Asisten AI Pro</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; height: 100dvh; }
+
+    #loginScreen {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 24px;
+      text-align: center;
+      gap: 16px;
+    }
+    #loginScreen h2 { color: #38bdf8; font-size: 22px; }
+    #loginScreen p { color: #94a3b8; font-size: 14px; max-width: 300px; line-height: 1.5; }
+
+    #appScreen { display: none; flex-direction: column; height: 100dvh; }
+    header {
+      background: #1e293b;
+      padding: 10px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #334155;
+      gap: 8px;
+    }
+    .user-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .user-info img { width: 32px; height: 32px; border-radius: 50%; border: 1px solid #38bdf8; flex-shrink: 0; }
+    .user-meta { display: flex; flex-direction: column; min-width: 0; }
+    .user-meta span#userNameLabel { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    
+    /* Badge Jabatan Tim */
+    .role-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      width: fit-content;
+      margin-top: 2px;
+      background: #334155;
+      color: #cbd5e1;
+    }
+    .role-tag.OWNER { background: #78350f; color: #fde047; border: 1px solid #f59e0b; }
+    .role-tag.TANGAN_KANAN { background: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6; }
+    .role-tag.TANGAN_KIRI { background: #064e3b; color: #6ee7b7; border: 1px solid #10b981; }
+
+    .header-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .btn-sm {
+      background: transparent;
+      border: 1px solid #475569;
+      color: #94a3b8;
+      padding: 4px 7px;
+      border-radius: 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .quota-badge {
+      background: #0f172a;
+      border: 1px solid #38bdf8;
+      color: #38bdf8;
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .quota-badge.habis { border-color: #ef4444; color: #ef4444; }
+
+    #chatBox {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg {
+      max-width: 82%;
+      padding: 10px 14px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.45;
+      word-wrap: break-word;
+      white-space: pre-wrap;
+    }
+    .msg.user { background: #2563eb; color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
+    .msg.ai { background: #1e293b; color: #e2e8f0; align-self: flex-start; border-bottom-left-radius: 4px; border: 1px solid #334155; }
+    .msg.error { background: #450a0a; color: #fca5a5; align-self: center; font-size: 13px; border: 1px solid #991b1b; text-align: center; }
+
+    .footer {
+      background: #1e293b;
+      padding: 10px 12px;
+      border-top: 1px solid #334155;
+    }
+    .turnstile-wrap {
+      display: flex;
+      justify-content: center;
+      margin-bottom: 6px;
+      min-height: 65px;
+    }
+    .meta-bar {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #94a3b8;
+      margin-bottom: 6px;
+      padding: 0 4px;
+    }
+    .input-row { display: flex; gap: 8px; }
+    textarea {
+      flex: 1;
+      background: #0f172a;
+      border: 1px solid #334155;
+      color: #f8fafc;
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 14px;
+      resize: none;
+      height: 44px;
+      max-height: 100px;
+      outline: none;
+    }
+    textarea:focus { border-color: #38bdf8; }
+    button#sendBtn {
+      background: #2563eb;
+      color: white;
+      border: none;
+      border-radius: 12px;
+      padding: 0 18px;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button#sendBtn:disabled { background: #475569; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+
+  <!-- LAYAR LOGIN GOOGLE -->
+  <div id="loginScreen">
+    <h2>Asisten AI</h2>
+    <p>Masuk dengan akun Google terverifikasi untuk melanjutkan.</p>
+    <div id="googleBtnContainer"></div>
+  </div>
+
+  <!-- LAYAR CHAT UTAMA -->
+  <div id="appScreen">
+    <header>
+      <div class="user-info">
+        <img id="userAvatar" src="" alt="Avatar" />
+        <div class="user-meta">
+          <span id="userNameLabel">Pengguna</span>
+          <span id="roleBadge" class="role-tag">Member</span>
+        </div>
+      </div>
+      <div class="header-right">
+        <button id="clearBtn" class="btn-sm">Hapus</button>
+        <button id="logoutBtn" class="btn-sm">Keluar</button>
+        <div id="quotaBadge" class="quota-badge">Sisa: 15/15</div>
+      </div>
+    </header>
+
+    <div id="chatBox"></div>
+
+    <div class="footer">
+      <div class="turnstile-wrap">
+        <div id="cf-turnstile"></div>
+      </div>
+      <div class="meta-bar">
+        <span id="cacheStatus">Cloud Sync Aktif</span>
+        <span id="charCount">0 / 600</span>
+      </div>
+      <div class="input-row">
+        <textarea id="msgInput" maxlength="600" placeholder="Ketik pertanyaan..." rows="1"></textarea>
+        <button id="sendBtn" disabled>Tunggu...</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ================= KONFIGURASI =================
+    const WORKER_URL = "https://NAMA-WORKER-KAMU.workers.dev";
+    const APP_TOKEN = "rahasia_apk_998877";
+    const TURNSTILE_SITE_KEY = "GANTI_SITE_KEY_TURNSTILE_KAMU";
+    const GOOGLE_CLIENT_ID = "GANTI_CLIENT_ID_GOOGLE_KAMU.apps.googleusercontent.com";
+    // ===============================================
+
+    let googleIdToken = localStorage.getItem("g_id_token") || "";
+    let cfToken = "";
+    let widgetId = null;
+    let currentLimit = 15;
+    let maxCharAllowed = 600;
+
+    const loginScreen = document.getElementById("loginScreen");
+    const appScreen = document.getElementById("appScreen");
+    const chatBox = document.getElementById("chatBox");
+    const msgInput = document.getElementById("msgInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const logoutBtn = document.getElementById("logoutBtn");
+    const charCount = document.getElementById("charCount");
+    const quotaBadge = document.getElementById("quotaBadge");
+    const roleBadge = document.getElementById("roleBadge");
+
+    function parseJwt(token) {
+      try {
+        return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      } catch (e) { return null; }
+    }
+
+    window.onload = function () {
+      if (window.google) {
+        google.accounts.id.initialize({
+          client_id: GOOGLE_CLIENT_ID,
+          callback: handleGoogleLogin
+        });
+        google.accounts.id.renderButton(
+          document.getElementById("googleBtnContainer"),
+          { theme: "filled_blue", size: "large", shape: "pill", text: "signin_with" }
+        );
+      }
+
+      if (googleIdToken) {
+        const payload = parseJwt(googleIdToken);
+        if (payload && payload.exp * 1000 > Date.now()) {
+          startApp(payload);
+        } else {
+          logout();
+        }
+      }
+    };
+
+    function handleGoogleLogin(response) {
+      googleIdToken = response.credential;
+      localStorage.setItem("g_id_token", googleIdToken);
+      const payload = parseJwt(googleIdToken);
+      if (payload) startApp(payload);
+    }
+
+    function applyRoleUI(role, roleLabel, limit) {
+      currentLimit = limit || 15;
+      roleBadge.textContent = roleLabel || "Member";
+      roleBadge.className = `role-tag ${role || "MEMBER"}`;
+      maxCharAllowed = (role && role !== "MEMBER") ? 1500 : 600;
+      msgInput.maxLength = maxCharAllowed;
+      charCount.textContent = `${msgInput.value.length} / ${maxCharAllowed}`;
+    }
+
+    async function startApp(profile) {
+      loginScreen.style.display = "none";
+      appScreen.style.display = "flex";
+      document.getElementById("userNameLabel").textContent = profile.name || "Pengguna";
+      document.getElementById("userAvatar").src = profile.picture || "";
+
+      if (window.turnstile && widgetId === null) {
+        widgetId = turnstile.render("#cf-turnstile", {
+          sitekey: TURNSTILE_SITE_KEY,
+          theme: "dark",
+          callback: function(token) {
+            cfToken = token;
+            if (!msgInput.disabled) {
+              sendBtn.disabled = false;
+              sendBtn.textContent = "Kirim";
+            }
+          },
+          "expired-callback": function() {
+            cfToken = "";
+            sendBtn.disabled = true;
+            sendBtn.textContent = "Verifikasi...";
+            turnstile.reset(widgetId);
+          }
+        });
+      }
+
+      chatBox.innerHTML = '<div class="msg ai">Memverifikasi akses akun & memuat riwayat...</div>';
+      try {
+        const res = await fetch(WORKER_URL, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-App-Token": APP_TOKEN,
+"Authorization": Bearer ${googleIdToken}
+},
+body: JSON.stringify({ action: "sync" })
+});
+const data = await res.json();
+if (res.status === 401) {
+logout();
+return;
+}
+chatBox.innerHTML = "";
+if (!res.ok || data.error) {
+addBubble(data.error || "Akses ditolak.", "error");
+msgInput.disabled = true;
+sendBtn.disabled = true;
+return;
+}
+applyRoleUI(data.role, data.roleLabel, data.limit);
+if (data.sisa !== undefined) updateQuota(data.sisa, data.limit);
+if (Array.isArray(data.history) && data.history.length > 0) {
+data.history.forEach(m => addBubble(m.text, m.role));
+} else {
+const tipTim = data.role !== "MEMBER" ? " Ketik /status untuk cek statistik server." : "";
+addBubble(Halo ${profile.name} (${data.roleLabel})! Jatah harianmu ${data.limit} pesan.${tipTim}, "ai");
+}
+} catch (e) {
+chatBox.innerHTML = 'Gagal memuat data dari server.';
+}
+}
+function logout() {
+localStorage.removeItem("g_id_token");
+googleIdToken = "";
+appScreen.style.display = "none";
+loginScreen.style.display = "flex";
+}
+logoutBtn.addEventListener("click", logout);
+clearBtn.addEventListener("click", async () => {
+chatBox.innerHTML = 'Membersihkan cache riwayat...';
+await fetch(WORKER_URL, {
+method: "POST",
+headers: {
+"Content-Type": "application/json",
+"X-App-Token": APP_TOKEN,
+"Authorization": Bearer ${googleIdToken}
+},
+body: JSON.stringify({ action: "clear" })
+});
+chatBox.innerHTML = 'Riwayat chat akunmu telah dihapus bersih.';
+});
+msgInput.addEventListener("input", () => {
+charCount.textContent = ${msgInput.value.length} / ${maxCharAllowed};
+});
+function addBubble(text, type) {
+const div = document.createElement("div");
+div.className = msg ${type};
+div.textContent = text;
+chatBox.appendChild(div);
+chatBox.scrollTop = chatBox.scrollHeight;
+return div;
+}
+function updateQuota(sisa, limit) {
+const lim = limit || currentLimit;
+if (typeof sisa === "number") {
+quotaBadge.textContent = Sisa: ${sisa}/${lim};
+if (sisa <= 0) {
+quotaBadge.classList.add("habis");
+msgInput.disabled = true;
+sendBtn.disabled = true;
+sendBtn.textContent = "Habis";
+msgInput.placeholder = "Kuota harian habis (reset besok)";
+}
+}
+}
+async function sendMessage() {
+const text = msgInput.value.trim();
+if (!text || sendBtn.disabled || !cfToken || !googleIdToken) return;
+const tokenToSend = cfToken;
+cfToken = "";
+addBubble(text, "user");
+msgInput.value = "";
+charCount.textContent = 0 / ${maxCharAllowed};
+sendBtn.disabled = true;
+sendBtn.textContent = "Mengirim...";
+const loadingBubble = addBubble("Sedang mengetik...", "ai");
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: {
+"Content-Type": "application/json",
+"X-App-Token": APP_TOKEN,
+"Authorization": Bearer ${googleIdToken}
+},
+body: JSON.stringify({
+action: "chat",
+message: text,
+cfToken: tokenToSend
+})
+});
+const data = await res.json();
+loadingBubble.remove();
+if (res.status === 401) {
+logout();
+return;
+}
+if (data.sisa !== undefined) updateQuota(data.sisa, data.limit);
+if (!res.ok || data.error) {
+addBubble(data.error || "Gagal memproses pesan.", "error");
+} else {
+addBubble(data.reply, "ai");
+}
+} catch (e) {
+loadingBubble.remove();
+addBubble("Gagal terhubung ke server.", "error");
+} finally {
+if (window.turnstile && widgetId !== null) {
+turnstile.reset(widgetId);
+}
+if (!msgInput.disabled) {
+sendBtn.textContent = "Verifikasi...";
+}
+}
+}
+sendBtn.addEventListener("click", sendMessage);
+msgInput.addEventListener("keydown", (e) => {
+if (e.key === "Enter" && !e.shiftKey) {
+e.preventDefault();
+sendMessage();
+}
+});
+
+
+
+---
+
+### Bagian 3: Prompt Lengkap (Jika Ingin Dikembangkan Lagi di AI Coding)
+```text
+Buatkan 2 file lengkap siap produksi (`worker.js` untuk Cloudflare Workers dan `index.html` untuk Cloudflare Pages yang dibungkus menjadi APK WebView) untuk aplikasi chat AI dengan sistem hierarki akses tim (Owner, Tangan Kanan, Tangan Kiri, dan Member):
+
+1. KEAMANAN HIERARKI TIM & SERVER (`worker.js`):
+   - Jangan pernah menaruh daftar email tim di sisi client. Simpan daftar email yang dipisahkan koma di Cloudflare Secrets: `OWNER_EMAILS`, `TANGAN_KANAN_EMAILS`, dan `TANGAN_KIRI_EMAILS`.
+   - Wajib verifikasi Google ID Token (`Authorization: Bearer <token>`) lewat `https://oauth2.googleapis.com/tokeninfo?id_token=...` dengan `email_verified` harus true dan `aud` cocok dengan `GOOGLE_CLIENT_ID`.
+   - Tentukan role otomatis di server berdasarkan email Google:
+     * `OWNER`: limit 100 pesan/hari, maks 1500 karakter.
+     * `TANGAN_KANAN`: limit 50 pesan/hari, maks 1500 karakter.
+     * `TANGAN_KIRI`: limit 30 pesan/hari, maks 1500 karakter.
+     * `MEMBER` (30 user umum): limit 15 pesan/hari, maks 600 karakter.
+   - Sediakan perintah rahasia `/status` yang hanya bisa dijalankan oleh role selain `MEMBER` untuk mengecek total pemakaian server hari ini dari KV (`stat_total_${YYYY-MM-DD}`).
+   - Wajib verifikasi Cloudflare Turnstile (`TURNSTILE_SECRET_KEY`), kunci `Origin` sesuai `ALLOWED_ORIGIN`, validasi header `X-App-Token`, rotasi & failover 2 API Key Gemini (`GEMINI_API_KEY` dan `GEMINI_API_KEY_2`), serta simpan profil dan cache 20 riwayat chat terakhir per akun di KV (`LIMIT_KV`).
+
+2. TAMPILAN & KEAMANAN CLIENT (`index.html`):
+   - Tanpa API Key dan tanpa daftar email tim di dalam kode HTML.
+   - Layar login menggunakan Google Identity Services (`https://accounts.google.com/gsi/client`).
+   - Setelah login dan sinkronisasi (`action: "sync"`), tampilkan foto profil, nama, badg

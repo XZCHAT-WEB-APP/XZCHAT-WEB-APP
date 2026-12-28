@@ -1,0 +1,793 @@
+Dengan pengaturan ini:
+• Saat Owner login Google, server otomatis memberinya ID 1.
+• Saat Tangan Kanan login Google, server otomatis memberinya ID 2.
+• Saat Tangan Kiri login Google, server otomatis memberinya ID 3.
+• Saat 30 Member biasa login Google, server otomatis memberi ID Nomor 8 digit (misalnya 84920174).
+• Langsung Nyambung: Member atau anggota tim cukup klik + ID lalu ketik 1, 2, 3, atau ID 8 digit teman—server otomatis menyambungkan pesan mereka tanpa membocorkan nama/email asli!
+
+Bagian 1: Kode Server Lengkap (worker.js — ID 1, 2, 3 Khusus Tim + Relay Chat)
+
+Ganti isi worker.js di Cloudflare Workers dengan kode utuh di bawah ini. Pastikan URL endpoint di dalamnya lengkap dan Secrets (OWNER_EMAILS, TANGAN_KANAN_EMAILS, TANGAN_KIRI_EMAILS, GEMINI_API_KEY, GEMINI_API_KEY_2, TURNSTILE_SECRET_KEY, GOOGLE_CLIENT_ID, APP_SECRET, ALLOWED_ORIGIN) serta KV LIMIT_KV sudah terpasang:
+javascript
+export default {
+  async fetch(request, env) {
+    const allowedOrigin = env.ALLOWED_ORIGIN || "*";
+    const corsHeaders = {
+      "Access-Control-Allow-Origin": allowedOrigin,
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, X-App-Token, Authorization",
+    };
+
+    if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: corsHeaders });
+
+    try {
+      // 1. CEK ORIGIN & TOKEN APLIKASI
+      const origin = request.headers.get("Origin") || "";
+      if (allowedOrigin !== "*" && origin !== allowedOrigin) {
+        return jsonRes({ error: "Akses ditolak: Sumber aplikasi tidak sah." }, 403, corsHeaders);
+      }
+      const clientToken = request.headers.get("X-App-Token") || "";
+      if (env.APP_SECRET && clientToken !== env.APP_SECRET) {
+        return jsonRes({ error: "Akses ditolak: Token aplikasi tidak valid." }, 403, corsHeaders);
+      }
+
+      // 2. VERIFIKASI LOGIN GOOGLE
+      const authHeader = request.headers.get("Authorization") || "";
+      const googleIdToken = authHeader.replace("Bearer ", "").trim();
+      if (!googleIdToken) return jsonRes({ error: "Silakan login Google terlebih dahulu." }, 401, corsHeaders);
+
+      const googleVerifyRes = await fetch(`https://googleapis.com{encodeURIComponent(googleIdToken)}`);
+      const googleUser = await googleVerifyRes.json();
+
+      if (!googleVerifyRes.ok || !googleUser.sub || !googleUser.email_verified || (env.GOOGLE_CLIENT_ID && googleUser.aud !== env.GOOGLE_CLIENT_ID)) {
+        return jsonRes({ error: "Sesi Login Google tidak valid." }, 401, corsHeaders);
+      }
+
+      const uid = googleUser.sub;
+      const userEmail = (googleUser.email || "").toLowerCase().trim();
+      const userName = googleUser.name || "Pengguna";
+
+      // 3. PENENTUAN ROLE TIM & ID KHUSUS (1 = OWNER, 2 = TANGAN KANAN, 3 = TANGAN KIRI)
+      const parseList = (str) => (str || "").split(",").map(e => e.toLowerCase().trim()).filter(Boolean);
+      let role = "MEMBER";
+      let roleLabel = "Member";
+      let dailyLimit = 15;
+      let myNumberId = generateNumberId(uid); // Default 8 digit untuk Member
+
+      if (parseList(env.OWNER_EMAILS).includes(userEmail)) {
+        role = "OWNER";
+        roleLabel = "Owner";
+        dailyLimit = 100;
+        myNumberId = "1";
+      } else if (parseList(env.TANGAN_KANAN_EMAILS).includes(userEmail)) {
+        role = "TANGAN_KANAN";
+        roleLabel = "Tangan Kanan";
+        dailyLimit = 50;
+        myNumberId = "2";
+      } else if (parseList(env.TANGAN_KIRI_EMAILS).includes(userEmail)) {
+        role = "TANGAN_KIRI";
+        roleLabel = "Tangan Kiri";
+        dailyLimit = 30;
+        myNumberId = "3";
+      }
+
+      // Daftarkan ID Nomor ke direktori KV agar selalu bisa dihubungi kapan saja
+      if (env.LIMIT_KV) {
+        await env.LIMIT_KV.put(`dir_num_${myNumberId}`, uid);
+      }
+
+      const body = await request.json();
+      const action = body.action || "chat";
+      const today = new Date().toISOString().slice(0, 10);
+      const quotaKey = `quota_g_${uid}_${today}`;
+      const usedCount = env.LIMIT_KV ? parseInt((await env.LIMIT_KV.get(quotaKey)) || "0", 10) : 0;
+
+      // ACTION 1: SINKRONISASI ID NOMOR, KUOTA AI & AMBIL KOTAK SURAT MASUK
+      if (action === "sync") {
+        let incomingMessages = [];
+        if (env.LIMIT_KV) {
+          const inboxKey = `inbox_${myNumberId}`;
+          const rawInbox = await env.LIMIT_KV.get(inboxKey);
+          if (rawInbox) {
+            incomingMessages = JSON.parse(rawInbox);
+            // Langsung hapus dari server setelah ditarik ke memori perangkat penerima
+            await env.LIMIT_KV.delete(inboxKey);
+          }
+        }
+        return jsonRes({
+          uid,
+          myNumberId,
+          sisa: Math.max(0, dailyLimit - usedCount),
+          limit: dailyLimit,
+          role,
+          roleLabel,
+          incoming: incomingMessages
+        }, 200, corsHeaders);
+      }
+
+      // ACTION 2: CEK ID NOMOR TUJUAN (Mendukung ID 1, 2, 3 maupun ID 8 digit)
+      if (action === "check_id") {
+        const targetId = (body.targetId || "").replace(/\D/g, "").slice(0, 12);
+        if (!targetId || targetId === myNumberId) {
+          return jsonRes({ error: "ID Nomor tidak valid atau milik sendiri." }, 400, corsHeaders);
+        }
+
+        // ID 1, 2, 3 selalu valid meskipun Owner/Tangan Kanan/Kiri belum login hari ini
+        const isVipId = ["1", "2", "3"].includes(targetId);
+        const exists = isVipId ? "VIP" : (env.LIMIT_KV ? await env.LIMIT_KV.get(`dir_num_${targetId}`) : null);
+
+        if (!exists) {
+          return jsonRes({ error: "ID Nomor tidak ditemukan. Pastikan temanmu sudah login di APK." }, 404, corsHeaders);
+        }
+        // Hanya kembalikan angka ID-nya saja (tidak membocorkan nama/email asli)
+        return jsonRes({ ok: true, targetId }, 200, corsHeaders);
+      }
+
+      // ACTION 3: KIRIM PESAN KE SESAMA USER PAKAI ID NOMOR (Gratis, tidak potong kuota AI)
+      if (action === "send_p2p") {
+        const targetId = (body.targetId || "").replace(/\D/g, "").slice(0, 12);
+        const text = (body.message || "").trim();
+        if (!targetId || targetId === myNumberId || !text || text.length > 1000) {
+          return jsonRes({ error: "ID tujuan atau pesan tidak valid." }, 400, corsHeaders);
+        }
+        if (!env.LIMIT_KV) return jsonRes({ error: "Storage server belum terhubung." }, 500, corsHeaders);
+
+        const isVipId = ["1", "2", "3"].includes(targetId);
+        const targetExists = isVipId ? "VIP" : await env.LIMIT_KV.get(`dir_num_${targetId}`);
+        if (!targetExists) {
+          return jsonRes({ error: "ID tujuan tidak terdaftar." }, 404, corsHeaders);
+        }
+
+        const inboxKey = `inbox_${targetId}`;
+        const existingRaw = await env.LIMIT_KV.get(inboxKey);
+        const inboxList = existingRaw ? JSON.parse(existingRaw) : [];
+
+        inboxList.push({
+          fromId: myNumberId,
+          text,
+          time: body.time || ""
+        });
+
+        await env.LIMIT_KV.put(inboxKey, JSON.stringify(inboxList.slice(-100)), { expirationTtl: 604800 });
+        return jsonRes({ ok: true }, 200, corsHeaders);
+      }
+
+      // ACTION 4: CHAT DENGAN ASISTEN AI (Wajib Turnstile CAPTCHA & Potong Kuota Harian)
+      const userMessage = (body.message || "").trim();
+      const turnstileToken = body.cfToken || "";
+      const clientIp = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
+
+      if (env.TURNSTILE_SECRET_KEY) {
+        if (!turnstileToken) return jsonRes({ error: "Verifikasi CAPTCHA belum selesai." }, 400, corsHeaders);
+        const verifyForm = new FormData();
+        verifyForm.append("secret", env.TURNSTILE_SECRET_KEY);
+        verifyForm.append("response", turnstileToken);
+        verifyForm.append("remoteip", clientIp);
+
+        const tsRes = await fetch("https://cloudflare.com", {
+          method: "POST",
+          body: verifyForm
+        });
+        const tsOutcome = await tsRes.json();
+        if (!tsOutcome.success) return jsonRes({ error: "Verifikasi anti-bot gagal." }, 403, corsHeaders);
+      }
+
+      const maxChars = role === "MEMBER" ? 600 : 1500;
+      if (!userMessage || userMessage.length > maxChars) {
+        return jsonRes({ error: `Pesan kosong atau melebihi ${maxChars} karakter.` }, 400, corsHeaders);
+      }
+      if (usedCount >= dailyLimit) {
+        return jsonRes({ error: `Kuota AI harian habis (${dailyLimit}/${dailyLimit}).`, sisa: 0, limit: dailyLimit }, 429, corsHeaders);
+      }
+
+      const clientContext = Array.isArray(body.context) ? body.context.slice(-4) : [];
+      const formattedContext = clientContext
+        .filter(m => m && typeof m.text === "string" && (m.role === "user" || m.role === "ai"))
+        .map(m => ({ role: m.role === "user" ? "user" : "model", parts: [{ text: m.text.slice(0, 500) }] }));
+
+      const apiKeys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
+      if (apiKeys.length === 0) return jsonRes({ error: "API Key belum diatur." }, 500, corsHeaders);
+      if (apiKeys.length > 1 && Math.random() < 0.5) apiKeys.reverse();
+
+      const geminiUrl = "https://googleapis.com";
+      const payload = JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: `Kamu adalah asisten AI chat untuk ${userName} (${roleLabel}, ID: ${myNumberId}). Jawab singkat, jelas, maksimal 3-4 kalimat.` }]
+        },
+        contents: [...formattedContext, { role: "user", parts: [{ text: userMessage }] }],
+        generationConfig: { maxOutputTokens: role === "MEMBER" ? 350 : 600, temperature: 0.7 }
+      });
+
+      let geminiRes = null, data = null;
+      for (const key of apiKeys) {
+        geminiRes = await fetch(geminiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+          body: payload
+        });
+        data = await geminiRes.json();
+        if (geminiRes.ok) break;
+      }
+
+      if (!geminiRes || !geminiRes.ok) {
+        return jsonRes({ error: "Server AI sibuk, coba lagi.", sisa: Math.max(0, dailyLimit - usedCount), limit: dailyLimit }, 502, corsHeaders);
+      }
+
+      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, tidak ada jawaban.";
+      const sisaBaru = Math.max(0, dailyLimit - (usedCount + 1));
+
+      if (env.LIMIT_KV) {
+        await env.LIMIT_KV.put(quotaKey, String(usedCount + 1), { expirationTtl: 86400 });
+      }
+
+      return jsonRes({ reply, sisa: sisaBaru, limit: dailyLimit }, 200, corsHeaders);
+
+    } catch (err) {
+      return jsonRes({ error: "Kesalahan server." }, 500, corsHeaders);
+    }
+  }
+};
+
+// Menghasilkan ID Nomor 8 digit unik & tetap untuk Member biasa (tidak pernah bentrok dengan 1, 2, 3)
+Use code with caution.
+function generateNumberId(uid) {
+let hash = 2166136261;
+for (let i = 0; i < uid.length; i++) {
+hash ^= uid.charCodeAt(i);
+hash = Math.imul(hash, 16777619);
+}
+const num = (Math.abs(hash) % 89999999) + 10000000;
+return String(num);
+}
+function jsonRes(obj, status, corsHeaders) {
+return new Response(JSON.stringify(obj), {
+status,
+headers: { ...corsHeaders, "Content-Type": "application/json" }
+});
+}
+
+---
+
+### Bagian 2: Kode Full Aplikasi (`index.html` — Kontak ID `1`, `2`, `3` & Member + Enkripsi Lokal)
+Salin kode utuh ini menjadi **`index.html`**, isi **4 konfigurasi** di `<script>`, lalu jalankan `node obfuscate.js` sebelum di-upload ke Cloudflare Pages dan dibungkus menjadi APK.
+
+*(Perubahan di `index.html` ini: mendukung tambah kontak ID 1–12 digit termasuk ID `1`, `2`, `3`, menampilkan label ID secara bersih tanpa membocorkan nama/email, dan menyimpan seluruh chat terenkripsi AES-GCM di IndexedDB perangkat masing-masing).*
+
+```html
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>WA AI & Chat ID</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #0b141a; color: #e9edef; display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+
+    #loginScreen {
+      flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center;
+      padding: 24px; text-align: center; gap: 16px; background: #111b21;
+    }
+    #loginScreen h2 { color: #00a884; font-size: 22px; }
+    #loginScreen p { color: #8696a0; font-size: 14px; max-width: 310px; line-height: 1.5; }
+
+    #mainApp { display: none; flex-direction: column; height: 100dvh; }
+
+    .home-header {
+      background: #202c33; padding: 12px 14px; display: flex; justify-content: space-between;
+      align-items: center; border-bottom: 1px solid #2a3942;
+    }
+    .my-id-box { display: flex; flex-direction: column; }
+    .my-id-title { font-size: 16px; font-weight: 700; color: #00a884; }
+    .my-id-sub { font-size: 12px; color: #e9edef; margin-top: 2px; cursor: pointer; }
+    .role-tag {
+      font-size: 9px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
+      background: #2a3942; color: #aebac1; margin-left: 6px;
+    }
+    .role-tag.OWNER { background: #78350f; color: #fde047; }
+    .role-tag.TANGAN_KANAN { background: #1e3a8a; color: #93c5fd; }
+    .role-tag.TANGAN_KIRI { background: #064e3b; color: #6ee7b7; }
+
+    .header-actions { display: flex; gap: 6px; }
+    .btn-wa {
+      background: #00a884; color: #0b141a; border: none; padding: 6px 10px;
+      border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .btn-sec {
+      background: #2a3942; color: #aebac1; border: none; padding: 6px 9px;
+      border-radius: 8px; font-size: 11px; cursor: pointer;
+    }
+
+    #contactListView { flex: 1; overflow-y: auto; background: #111b21; }
+    .chat-item {
+      display: flex; align-items: center; padding: 12px 14px; gap: 12px;
+      border-bottom: 1px solid #202c33; cursor: pointer;
+    }
+    .chat-item:active { background: #202c33; }
+    .avatar-circle {
+      width: 44px; height: 44px; border-radius: 50%; background: #005c4b; color: #e9edef;
+      display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; flex-shrink: 0;
+    }
+    .avatar-circle.ai { background: #00a884; color: #0b141a; }
+    .avatar-circle.vip { background: #78350f; color: #fde047; border: 1px solid #f59e0b; }
+    .chat-item-info { flex: 1; min-width: 0; }
+    .chat-item-top { display: flex; justify-content: space-between; margin-bottom: 3px; }
+    .chat-item-name { font-size: 15px; font-weight: 600; color: #e9edef; }
+    .chat-item-time { font-size: 11px; color: #8696a0; }
+    .chat-item-preview { font-size: 13px; color: #8696a0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    #chatRoomView { display: none; flex-direction: column; height: 100dvh; }
+    .room-header {
+      background: #202c33; padding: 10px 12px; display: flex; justify-content: space-between;
+      align-items: center; border-bottom: 1px solid #2a3942; gap: 8px;
+    }
+    .room-left { display: flex; align-items: center; gap: 8px; }
+    .back-btn { background: none; border: none; color: #00a884; font-size: 20px; font-weight: bold; cursor: pointer; padding-right: 4px; }
+    .quota-badge {
+      background: #0b141a; border: 1px solid #00a884; color: #00a884;
+      padding: 4px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    }
+
+    #chatBox {
+      flex: 1; overflow-y: auto; padding: 14px 12px; display: flex; flex-direction: column; gap: 8px;
+      background-color: #0b141a; background-image: radial-gradient(#182229 1px, transparent 1px); background-size: 16px 16px;
+    }
+    .msg-row { display: flex; flex-direction: column; max-width: 82%; }
+    .msg-row.user { align-self: flex-end; }
+    .msg-row.other { align-self: flex-start; }
+    .msg-row.error { align-self: center; max-width: 90%; }
+
+    .bubble {
+      padding: 8px 12px 6px 12px; border-radius: 10px; font-size: 14px; line-height: 1.42;
+      word-wrap: break-word; white-space: pre-wrap; box-shadow: 0 1px 1px rgba(0,0,0,0.25);
+    }
+    .msg-row.user .bubble { background: #005c4b; color: #e9edef; border-top-right-radius: 2px; }
+    .msg-row.other .bubble { background: #202c33; color: #e9edef; border-top-left-radius: 2px; }
+    .msg-row.error .bubble { background: #3b1219; color: #fca5a5; font-size: 12px; text-align: center; }
+    .msg-meta { display: flex; justify-content: flex-end; gap: 4px; font-size: 10px; color: #8696a0; margin-top: 3px; }
+    .msg-row.user .msg-meta { color: #99beb7; }
+
+    .footer { background: #202c33; padding: 8px 10px; border-top: 1px solid #2a3942; }
+    .turnstile-wrap { display: flex; justify-content: center; margin-bottom: 4px; min-height: 65px; }
+    .input-row { display: flex; gap: 8px; align-items: flex-end; }
+    textarea {
+      flex: 1; background: #2a3942; border: none; color: #e9edef; border-radius: 20px;
+      padding: 10px 15px; font-size: 14px; resize: none; height: 42px; max-height: 100px; outline: none;
+    }
+    button#sendBtn {
+      background: #00a884; color: #0b141a; border: none; border-radius: 50%; width: 42px; height: 42px;
+      font-weight: 700; font-size: 16px; cursor: pointer; flex-shrink: 0;
+    }
+    button#sendBtn:disabled { background: #374248; color: #8696a0; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+
+  <div id="loginScreen">
+    <h2>WA AI & Chat ID</h2>
+    <p>Login Google untuk terhubung. ID 1, 2, 3 khusus tim inti, dan semua chat disimpan terenkripsi di perangkat masing-masing.</p>
+    <div id="googleBtnContainer"></div>
+  </div>
+
+  <div id="mainApp">
+    <div id="contactListView">
+      <div class="home-header">
+        <div class="my-id-box" id="copyMyIdBtn" title="Klik untuk salin ID">
+          <div class="my-id-title">Chat Terenkripsi <span id="roleBadge" class="role-tag">Member</span></div>
+          <div class="my-id-sub" id="myIdDisplay">ID Saya: Memuat...</div>
+        </div>
+        <div class="header-actions">
+          <button id="addContactBtn" class="btn-wa">+ ID</button>
+          <button id="logoutBtn" class="btn-sec">Keluar</button>
+        </div>
+      </div>
+      <div id="contactsContainer"></div>
+    </div>
+
+    <div id="chatRoomView">
+      <div class="room-header">
+        <div class="room-left">
+          <button id="backBtn" class="back-btn">&#8592;</button>
+          <div>
+            <div id="roomTitle" style="font-size:15px; font-weight:600;">Asisten AI</div>
+            <div id="roomSub" style="font-size:11px; color:#00a884;">online • lokal terenkripsi</div>
+          </div>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button id="clearChatBtn" class="btn-sec">Hapus</button>
+          <div id="quotaBadge" class="quota-badge">15/15</div>
+        </div>
+      </div>
+
+      <div id="chatBox"></div>
+
+      <div class="footer">
+        <div class="turnstile-wrap" id="turnstileBox">
+          <div id="cf-turnstile"></div>
+        </div>
+        <div class="input-row">
+          <textarea id="msgInput" maxlength="600" placeholder="Ketik pesan..." rows="1"></textarea>
+          <button id="sendBtn">&#10148;</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ================= KONFIGURASI =================
+    const WORKER_URL = "https://NAMA-WORKER-KAMU.workers.dev";
+    const APP_TOKEN = "rahasia_apk_998877";
+    const TURNSTILE_SITE_KEY = "GANTI_SITE_KEY_TURNSTILE_KAMU";
+    const GOOGLE_CLIENT_ID = "GANTI_CLIENT_ID_GOOGLE_KAMU.apps.googleusercontent.com";
+    // ===============================================
+
+    let googleIdToken = localStorage.getItem("g_id_token") || "";
+    let currentUid = "";
+    let myNumberId = "";
+    let cryptoKey = null;
+    let cfToken = "";
+    let widgetId = null;
+    let activeChatId = "";
+    let aiLimit = 15;
+    let aiSisa = 15;
+    let syncTimer = null;
+
+    const loginScreen = document.getElementById("loginScreen");
+    const mainApp = document.getElementById("mainApp");
+    const contactListView = document.getElementById("contactListView");
+    const chatRoomView = document.getElementById("chatRoomView");
+    const contactsContainer = document.getElementById("contactsContainer");
+    const chatBox = document.getElementById("chatBox");
+    const msgInput = document.getElementById("msgInput");
+    const sendBtn = document.getElementById("sendBtn");
+
+    function parseJwt(token) {
+      try { return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch (e) { return null; }
+    }
+
+    function getTimeNow() {
+      const d = new Date();
+      return d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
+    }
+
+    async function deriveUserCryptoKey(uid) {
+      const enc = new TextEncoder();
+const mat = await crypto.subtle.importKey("raw", enc.encode(uid + "WA_LOCAL_VAULT"), { name: "PBKDF2" }, false, ["deriveKey"]);
+return crypto.subtle.deriveKey(
+{ name: "PBKDF2", salt: enc.encode("SALT" + uid), iterations: 100000, hash: "SHA-256" },
+mat, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+);
+}
+async function encryptObj(obj) {
+const iv = crypto.getRandomValues(new Uint8Array(12));
+const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, new TextEncoder().encode(JSON.stringify(obj)));
+return { iv: Array.from(iv), data: Array.from(new Uint8Array(data)) };
+}
+async function decryptObj(rec) {
+const dec = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(rec.iv) }, cryptoKey, new Uint8Array(rec.data));
+return JSON.parse(new TextDecoder().decode(dec));
+}
+function openVaultDB(uid) {
+return new Promise((resolve, reject) => {
+const req = indexedDB.open(WA_VAULT_V2_${uid}, 1);
+req.onupgradeneeded = (e) => {
+const db = e.target.result;
+if (!db.objectStoreNames.contains("chats")) db.createObjectStore("chats", { keyPath: "id", autoIncrement: true });
+if (!db.objectStoreNames.contains("contacts")) db.createObjectStore("contacts", { keyPath: "contactId" });
+};
+req.onsuccess = () => resolve(req.result);
+req.onerror = () => reject(req.error);
+});
+}
+async function saveChatLocal(contactId, msgObj) {
+const db = await openVaultDB(currentUid);
+const enc = await encryptObj(msgObj);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readwrite");
+tx.objectStore("chats").add({ contactId, ...enc });
+tx.oncomplete = () => resolve();
+});
+}
+async function getChatsByContact(contactId) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readonly");
+const req = tx.objectStore("chats").getAll();
+req.onsuccess = async () => {
+const list = [];
+for (const item of req.result) {
+if (item.contactId === contactId) {
+try { list.push(await decryptObj(item)); } catch (e) {}
+}
+}
+resolve(list);
+};
+});
+}
+async function clearChatsByContact(contactId) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("chats", "readwrite");
+const store = tx.objectStore("chats");
+const req = store.openCursor();
+req.onsuccess = (e) => {
+const cursor = e.target.result;
+if (cursor) {
+if (cursor.value.contactId === contactId) cursor.delete();
+cursor.continue();
+} else {
+resolve();
+}
+};
+});
+}
+async function saveContactId(contactId, lastText, lastTime) {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("contacts", "readwrite");
+tx.objectStore("contacts").put({ contactId, lastText, lastTime });
+tx.oncomplete = () => resolve();
+});
+}
+async function getAllContacts() {
+const db = await openVaultDB(currentUid);
+return new Promise((resolve) => {
+const tx = db.transaction("contacts", "readonly");
+const req = tx.objectStore("contacts").getAll();
+req.onsuccess = () => resolve(req.result || []);
+});
+}
+window.onload = function () {
+if (window.google) {
+google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: handleGoogleLogin });
+google.accounts.id.renderButton(document.getElementById("googleBtnContainer"), { theme: "filled_blue", size: "large", shape: "pill" });
+}
+if (googleIdToken) {
+const payload = parseJwt(googleIdToken);
+if (payload && payload.exp * 1000 > Date.now()) startApp(payload);
+else logout();
+}
+};
+function handleGoogleLogin(res) {
+googleIdToken = res.credential;
+localStorage.setItem("g_id_token", googleIdToken);
+const payload = parseJwt(googleIdToken);
+if (payload) startApp(payload);
+}
+async function startApp(profile) {
+currentUid = profile.sub;
+cryptoKey = await deriveUserCryptoKey(currentUid);
+loginScreen.style.display = "none";
+mainApp.style.display = "flex";
+if (window.turnstile && widgetId === null) {
+widgetId = turnstile.render("#cf-turnstile", {
+sitekey: TURNSTILE_SITE_KEY,
+theme: "dark",
+callback: (token) => { cfToken = token; updateSendBtnState(); },
+"expired-callback": () => { cfToken = ""; updateSendBtnState(); turnstile.reset(widgetId); }
+});
+}
+await syncWithServer();
+await renderContactList();
+if (syncTimer) clearInterval(syncTimer);
+syncTimer = setInterval(async () => {
+if (currentUid && googleIdToken) await syncWithServer();
+}, 5000);
+}
+async function syncWithServer() {
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "sync" })
+});
+if (res.status === 401) { logout(); return; }
+const data = await res.json();
+if (!res.ok) return;
+myNumberId = data.myNumberId;
+aiLimit = data.limit || 15;
+aiSisa = data.sisa ?? 15;
+document.getElementById("myIdDisplay").textContent = ID Saya: ${myNumberId} (Ketuk Salin);
+const roleBadge = document.getElementById("roleBadge");
+roleBadge.textContent = data.roleLabel || "Member";
+roleBadge.className = role-tag ${data.role || "MEMBER"};
+document.getElementById("quotaBadge").textContent = ${aiSisa}/${aiLimit};
+if (Array.isArray(data.incoming) && data.incoming.length > 0) {
+for (const msg of data.incoming) {
+const senderId = msg.fromId;
+const t = msg.time || getTimeNow();
+await saveContactId(senderId, msg.text, t);
+await saveChatLocal(senderId, { sender: "other", text: msg.text, time: t });
+if (activeChatId === senderId) {
+appendBubble(msg.text, "other", t);
+}
+}
+await renderContactList();
+}
+} catch (e) {}
+}
+document.getElementById("copyMyIdBtn").addEventListener("click", () => {
+if (myNumberId) {
+navigator.clipboard?.writeText(myNumberId);
+alert("ID Nomor kamu disalin: " + myNumberId);
+}
+});
+// Tambah Kontak pakai ID Nomor (Mendukung ID 1, 2, 3 maupun ID 8 digit)
+document.getElementById("addContactBtn").addEventListener("click", async () => {
+const inputId = prompt("Masukkan ID Nomor tujuan (Contoh: 1, 2, 3, atau 8 digit ID):");
+if (!inputId) return;
+const cleanId = inputId.replace(/\D/g, "");
+if (!cleanId) return;
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "check_id", targetId: cleanId })
+});
+const data = await res.json();
+if (!res.ok || data.error) {
+alert(data.error || "ID tidak ditemukan.");
+return;
+}
+// Simpan kontak hanya dengan ID-nya saja (tidak auto-save nama)
+await saveContactId(data.targetId, "Ketuk untuk mulai chat", getTimeNow());
+await renderContactList();
+openChatRoom(data.targetId);
+});
+async function renderContactList() {
+const contacts = await getAllContacts();
+contactsContainer.innerHTML = "";
+const aiDiv = document.createElement("div");
+aiDiv.className = "chat-item";
+aiDiv.innerHTML =  <div class="avatar-circle ai">AI</div> <div class="chat-item-info"> <div class="chat-item-top"> <span class="chat-item-name">Asisten AI</span> <span class="chat-item-time">Kuota ${aiSisa}/${aiLimit}</span> </div> <div class="chat-item-preview">Tanya jawab AI (tersimpan lokal di HP)</div> </div>;
+aiDiv.onclick = () => openChatRoom("AI_BOT");
+contactsContainer.appendChild(aiDiv);
+for (const c of contacts) {
+const isVip = ["1", "2", "3"].includes(c.contactId);
+const div = document.createElement("div");
+div.className = "chat-item";
+div.innerHTML =  <div class="avatar-circle ${isVip ? "vip" : ""}">${isVip ? "ID " + c.contactId : "#"}</div> <div class="chat-item-info"> <div class="chat-item-top"> <span class="chat-item-name">ID: ${c.contactId}</span> <span class="chat-item-time">${c.lastTime || ""}</span> </div> <div class="chat-item-preview">${c.lastText || ""}</div> </div>;
+div.onclick = () => openChatRoom(c.contactId);
+contactsContainer.appendChild(div);
+}
+}
+async function openChatRoom(contactId) {
+activeChatId = contactId;
+contactListView.style.display = "none";
+chatRoomView.style.display = "flex";
+const isAI = contactId === "AI_BOT";
+document.getElementById("roomTitle").textContent = isAI ? "Asisten AI" : ID: ${contactId};
+document.getElementById("roomSub").textContent = isAI ? "AI Bot • Potong kuota harian" : "Chat Pribadi ID • Gratis tanpa kuota";
+document.getElementById("quotaBadge").style.display = isAI ? "block" : "none";
+document.getElementById("turnstileBox").style.display = isAI ? "flex" : "none";
+chatBox.innerHTML = "";
+const history = await getChatsByContact(contactId);
+if (history.length === 0) {
+appendBubble(isAI ? "Halo! Tanyakan apa saja ke AI." : Mulai chat terenkripsi dengan ID ${contactId}., "other", getTimeNow());
+} else {
+history.forEach(m => appendBubble(m.text, m.sender, m.time));
+}
+updateSendBtnState();
+}
+document.getElementById("backBtn").addEventListener("click", async () => {
+activeChatId = "";
+chatRoomView.style.display = "none";
+contactListView.style.display = "block";
+await renderContactList();
+});
+document.getElementById("clearChatBtn").addEventListener("click", async () => {
+if (!activeChatId) return;
+await clearChatsByContact(activeChatId);
+chatBox.innerHTML = "";
+appendBubble("Riwayat chat di perangkat ini telah dihapus.", "other", getTimeNow());
+});
+function updateSendBtnState() {
+if (activeChatId === "AI_BOT") {
+sendBtn.disabled = !cfToken || aiSisa <= 0;
+} else {
+sendBtn.disabled = false;
+}
+}
+function appendBubble(text, sender, timeStr) {
+const row = document.createElement("div");
+row.className = msg-row ${sender};
+const bubble = document.createElement("div");
+bubble.className = "bubble";
+bubble.textContent = text;
+if (sender === "user" || sender === "other") {
+const meta = document.createElement("div");
+meta.className = "msg-meta";
+const ticks = sender === "user" ? ' ✓✓' : "";
+meta.innerHTML = <span>${timeStr}</span>${ticks};
+bubble.appendChild(meta);
+}
+row.appendChild(bubble);
+chatBox.appendChild(row);
+chatBox.scrollTop = chatBox.scrollHeight;
+return row;
+}
+async function sendMessage() {
+const text = msgInput.value.trim();
+if (!text || sendBtn.disabled || !activeChatId) return;
+const t = getTimeNow();
+msgInput.value = "";
+appendBubble(text, "user", t);
+await saveChatLocal(activeChatId, { sender: "user", text, time: t });
+if (activeChatId !== "AI_BOT") {
+await saveContactId(activeChatId, "Anda: " + text, t);
+await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "send_p2p", targetId: activeChatId, message: text, time: t })
+});
+return;
+}
+const tokenToSend = cfToken;
+cfToken = "";
+sendBtn.disabled = true;
+const prevChats = await getChatsByContact("AI_BOT");
+const context = prevChats.slice(-5, -1).map(m => ({ role: m.sender === "user" ? "user" : "ai", text: m.text }));
+const loading = appendBubble("mengetik...", "other", "");
+try {
+const res = await fetch(WORKER_URL, {
+method: "POST",
+headers: { "Content-Type": "application/json", "X-App-Token": APP_TOKEN, "Authorization": Bearer ${googleIdToken} },
+body: JSON.stringify({ action: "chat", message: text, context, cfToken: tokenToSend })
+});
+const data = await res.json();
+loading.remove();
+if (data.sisa !== undefined) {
+aiSisa = data.sisa;
+document.getElementById("quotaBadge").textContent = ${aiSisa}/${aiLimit};
+}
+if (!res.ok || data.error) {
+appendBubble(data.error || "Gagal memproses pesan.", "error", t);
+} else {
+const rt = getTimeNow();
+appendBubble(data.reply, "other", rt);
+await saveChatLocal("AI_BOT", { sender: "other", text: data.reply, time: rt });
+}
+} catch (e) {
+loading.remove();
+appendBubble("Gagal terhubung ke server.", "error", t);
+} finally {
+if (window.turnstile && widgetId !== null) turnstile.reset(widgetId);
+updateSendBtnState();
+}
+}
+sendBtn.addEventListener("click", sendMessage);
+msgInput.addEventListener("keydown", (e) => {
+if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+});
+function logout() {
+if (syncTimer) clearInterval(syncTimer);
+localStorage.removeItem("g_id_token");
+googleIdToken = "";
+currentUid = "";
+mainApp.style.display = "none";
+loginScreen.style.display = "flex";
+}
+document.getElementById("logoutBtn").addEventListener("click", logout);
+
+
+
+---
+
+### Bagian 3: Prompt Lengkap (Untuk AI Coding / Agent)
+```text
+Buatkan 2 file lengkap siap produksi (`worker.js` untuk Cloudflare Workers dan `index.html` untuk Cloudflare Pages yang di-obfuscate dan dibungkus menjadi APK WebView) untuk aplikasi chat bertema WhatsApp Dark Mode dengan sistem ID Nomor khusus tim (1 = Owner, 2 = Tangan Kanan, 3 = Tangan Kiri) dan ID 8 digit untuk member:
+
+1. SERVER RELAY & KEAMANAN (`worker.js`):
+   - Wajib verifikasi Google ID Token (`https://oauth2.googleapis.com/tokeninfo?id_token=...`), Origin, dan header `X-App-Token`.
+   - Tentukan role dan ID Nomor otomatis di server berdasarkan daftar email Google di Cloudflare Secrets:
+     * `OWNER_EMAILS` -> role `OWNER`, `myNumberId = "1"`, limit AI 100/hari.
+     * `TANGAN_KANAN_EMAILS` -> role `TANGAN_KANAN`, `myNumberId = "2"`, limit AI 50/hari.
+     * `TANGAN_KIRI_EMAILS` -> role `TANGAN_KIRI`, `myNumberId = "3"`, limit AI 30/hari.
+     * Member umum -> role `MEMBER`, `myNumberId` 8 digit unik dari hash UID Google, limit AI 15/hari.
+   - Dukung 4 action: `"sync"` (kembalikan `myNumberId`, role, sisa kuota AI, serta ambil dan langsung hapus kotak surat sementara `inbox_${myNumberId}` dari KV), `"check_id"` (validasi ID `1`, `2`, `3`, atau ID 8 digit terdaftar tanpa membocorkan nama/email asli), `"send_p2p"` (kirim pesan antar-ID tanpa memotong kuota AI), dan `"chat"` (verifikasi Cloudflare Turnstile `TURNSTILE_SECRET_KEY`, rotasi & failover 2 API Key Gemini `GEMINI_API_KEY` & `GEMINI_API_KEY_2`).
+
+2. CLIENT TEMA WHATSAPP & PENYIMPANAN LOKAL TERENKRIPSI (`index.html`):
+   - Beranda menampilkan `ID Saya` (1, 2, 3, atau 8 digit) yang bisa disalin, tombol `+ ID` untuk menambah kontak berdasarkan ID Nomor saja (tanpa auto-save nama), kontak `Asisten AI`, dan daftar chat.
+   - Simpan seluruh pesan dan daftar kontak secara terisolasi per perangkat & per akun G

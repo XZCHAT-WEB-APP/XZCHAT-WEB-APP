@@ -1,0 +1,20 @@
+name = "xzchat-api-worker"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Create a KV Namespace named LIMIT_KV in Cloudflare Dashboard, then replace id below:
+[[kv_namespaces]]
+binding = "LIMIT_KV"
+id = "REPLACE_WITH_YOUR_LIMIT_KV_ID"
+
+# Configure these secrets in Cloudflare Dashboard -> Settings -> Variables and Secrets:
+# - GEMINI_API_KEY
+# - GEMINI_API_KEY_2 (optional failover)
+# - SESSION_SECRET (recommended random signing key)
+# - PORTAL_PASSCODE (Team Portal access lock password)
+# - TEAM_OWNER_PASSCODE
+# - TEAM_KANAN_PASSCODE
+# - TEAM_KIRI_PASSCODE
+# - GOOGLE_CLIENT_ID (optional Google Sign-In)
+# - TURNSTILE_SECRET_KEY (optional Cloudflare Turnstile)
+# - ALLOWED_ORIGINS (e.g. https://your-project.pages.dev)
