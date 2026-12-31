@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { Play, RotateCcw, Square, Star } from 'lucide-react';
 import type { StickerPlayState } from '../types/xzchat';
 import { inferMime, transitionStickerPlayback } from '../utils/chatLogic';
-import { loadMediaBlob } from '../utils/vault';
+import { fetchMediaBlob } from '../utils/api';
+import { loadMediaBlob, saveMediaBlob } from '../utils/vault';
 
 interface StickerPlayerProps {
   userId: string;
   mediaKey: string;
+  mediaId?: string;
   audioKey?: string;
   vid: boolean;
   snd: boolean;
@@ -29,6 +31,7 @@ interface StickerPlayerProps {
 export function StickerPlayer({
   userId,
   mediaKey,
+  mediaId,
   audioKey,
   vid,
   snd,
@@ -58,8 +61,20 @@ export function StickerPlayer({
     setPlayState('idle');
 
     (async () => {
-      const blob = await loadMediaBlob(userId, mediaKey);
+      let blob = mediaKey ? await loadMediaBlob(userId, mediaKey) : null;
       if (!active) return;
+      if (!blob && mediaId) {
+        try {
+          const downloaded = await fetchMediaBlob(mediaId);
+          if (!active) return;
+          if (downloaded) {
+            blob = downloaded;
+            void saveMediaBlob(userId, mediaKey || `msg:dl:${mediaId}`, downloaded);
+          }
+        } catch {
+          // ignore network error
+        }
+      }
       if (!blob) {
         setMissing(true);
         return;
@@ -86,7 +101,7 @@ export function StickerPlayer({
       if (createdMediaUrl) URL.revokeObjectURL(createdMediaUrl);
       if (createdAudioUrl) URL.revokeObjectURL(createdAudioUrl);
     };
-  }, [userId, mediaKey, audioKey, vid, snd, mime, amime]);
+  }, [userId, mediaKey, mediaId, audioKey, vid, snd, mime, amime]);
 
   const stopPlayback = () => {
     const next = transitionStickerPlayback(playStateRef.current, 'STOP');

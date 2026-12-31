@@ -81,3 +81,70 @@ export async function apiFetch<T = unknown>(
   }
   return data as T;
 }
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      resolve(res);
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca berkas.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export interface UploadedMediaResult {
+  ok: boolean;
+  mediaId: string;
+  mime: string;
+  name: string;
+  size: number;
+}
+
+export async function uploadMediaBlob(params: {
+  blob: Blob;
+  name: string;
+  mime: string;
+  recipientId?: string;
+  groupId?: string;
+}): Promise<UploadedMediaResult> {
+  const dataBase64 = await blobToBase64(params.blob);
+  return apiFetch<UploadedMediaResult>('/api/media/upload', {
+    method: 'POST',
+    body: JSON.stringify({
+      dataBase64,
+      name: params.name,
+      mime: params.mime,
+      ...(params.groupId ? { groupId: params.groupId } : { recipientId: params.recipientId }),
+    }),
+  });
+}
+
+export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
+  const cleanId = mediaId.trim();
+  if (!cleanId) return null;
+  const headers = new Headers();
+  headers.set('X-Requested-With', 'XMLHttpRequest');
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  const url = `/api/media/${encodeURIComponent(cleanId)}`;
+  const targetUrl = API_BASE ? `${API_BASE}${url}` : url;
+  const res = await fetch(targetUrl, {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
+      unauthorizedFired = true;
+      clearAuthToken();
+      onUnauthorizedCb();
+    }
+    return null;
+  }
+  const blob = await res.blob();
+  return blob.size > 0 ? blob : null;
+}
+

@@ -1,16 +1,21 @@
-import { useEffect, useState } from 'react';
-import { ArrowLeft, Copy, Globe, LogOut, Plus, Search, ShieldCheck, X } from 'lucide-react';
-import type { AiModelId, AppLang, PublicContactResult, SavedContact, UserProfile } from '../types/xzchat';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, Check, Copy, Globe, ImagePlus, Lock, LogOut, Palette, Plus, RotateCcw, Search, ShieldCheck, Sparkles, X } from 'lucide-react';
+import type { AiModelId, AppLang, AvatarFrameId, ChatColorThemeId, PublicContactResult, SavedContact, UserProfile } from '../types/xzchat';
 import {
   AI_MODELS,
+  AVATAR_FRAMES,
   BOT_ID,
+  CHAT_COLOR_THEMES,
   WHATSAPP_CHANNEL_URL,
+  canUseAvatarFrame,
   getAvatarHue,
   getAvatarInitial,
+  resolveEffectiveAvatarFrame,
   validateContactSearchId,
 } from '../utils/chatLogic';
 import { I18N } from '../utils/i18n';
 import { apiFetch, ApiError } from '../utils/api';
+import { AvatarFrame } from './AvatarFrame';
 import { RoleInlineLabel } from './BrandMark';
 import { WhatsAppChannelCard } from './WhatsAppChannelCard';
 
@@ -104,7 +109,7 @@ export function AddContactDialog({
   return (
     <ModalShell title="Cari ID Pengguna Lain" onClose={onClose}>
       <p className="text-[13px] text-[var(--mute)] leading-relaxed">
-        Demi privasi, Anda hanya dapat mencari dan menghubungi <b>ID pengguna lain</b> (contoh: <span className="font-mono-id font-bold">1</span>, <span className="font-mono-id font-bold">2</span>, <span className="font-mono-id font-bold">3</span>, atau 6 digit angka). Email dan daftar pengguna tidak pernah ditampilkan.
+        Demi privasi, Anda hanya dapat mencari dan menghubungi <b>ID pengguna lain</b> (6 atau 8 digit angka). Identitas internal, email, dan daftar pengguna tidak pernah ditampilkan.
       </p>
 
       <form onSubmit={handleSearch} className="flex gap-2">
@@ -238,10 +243,17 @@ export function SettingsDialog({
   lang,
   aiModel,
   enterToSend,
+  wallpaperUrl,
+  wallpaperDim,
+  chatColorTheme = 'emerald',
+  onChangeChatColorTheme,
   whatsappUrl,
   onClose,
   onSave,
   onChangeLang,
+  onSelectWallpaper,
+  onResetWallpaper,
+  onChangeWallpaperDim,
   onCopyId,
   onLogout,
 }: {
@@ -250,10 +262,17 @@ export function SettingsDialog({
   lang: AppLang;
   aiModel: AiModelId;
   enterToSend: boolean;
+  wallpaperUrl?: string;
+  wallpaperDim?: number;
+  chatColorTheme?: ChatColorThemeId;
+  onChangeChatColorTheme?: (theme: ChatColorThemeId) => void;
   whatsappUrl?: string;
   onClose: () => void;
-  onSave: (next: { name: string; aiModel: AiModelId; enterToSend: boolean }) => void;
+  onSave: (next: { name: string; aiModel: AiModelId; enterToSend: boolean; avatarFrame: AvatarFrameId }) => void;
   onChangeLang: (next: AppLang) => void;
+  onSelectWallpaper?: (file: File) => void;
+  onResetWallpaper?: () => void;
+  onChangeWallpaperDim?: (dim: number) => void;
   onCopyId: () => void;
   onLogout?: () => void;
 }) {
@@ -262,12 +281,16 @@ export function SettingsDialog({
   const [name, setName] = useState(user.name);
   const [model, setModel] = useState<AiModelId>(aiModel);
   const [enter, setEnter] = useState(enterToSend);
+  const [frame, setFrame] = useState<AvatarFrameId>(resolveEffectiveAvatarFrame(user.role, user.avatarFrame));
+  const [frameTab, setFrameTab] = useState<'all' | 'exclusive' | 'cowo' | 'cewe'>('all');
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setName(user.name);
     setModel(aiModel);
     setEnter(enterToSend);
-  }, [open, user.name, aiModel, enterToSend]);
+    setFrame(resolveEffectiveAvatarFrame(user.role, user.avatarFrame));
+  }, [open, user.name, user.role, user.avatarFrame, aiModel, enterToSend]);
 
   if (!open) return null;
 
@@ -302,7 +325,12 @@ export function SettingsDialog({
         <button
           type="button"
           onClick={() => {
-            onSave({ name: name.trim().slice(0, 24) || user.name, aiModel: model, enterToSend: enter });
+            onSave({
+              name: name.trim().slice(0, 24) || user.name,
+              aiModel: model,
+              enterToSend: enter,
+              avatarFrame: frame,
+            });
             onClose();
           }}
           className="xz-btn-primary px-5 min-h-[42px] rounded-2xl text-[13.5px] font-bold cursor-pointer shrink-0"
@@ -320,15 +348,17 @@ export function SettingsDialog({
               {t.settingsProfileSection}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3.5 min-w-0">
-                <div
-                  className="w-14 h-14 rounded-full flex items-center justify-center font-extrabold text-white text-[20px] border-2 border-white shadow-md shrink-0"
-                  style={{
-                    background: `linear-gradient(145deg, hsl(${getAvatarHue(user.id)} 65% 52%), hsl(${getAvatarHue(user.id)} 70% 34%))`,
-                  }}
-                >
-                  {getAvatarInitial(user.name, user.id)}
-                </div>
+              <div className="flex items-center gap-5 min-w-0 py-2 pl-2">
+                <AvatarFrame frameId={frame} size={62}>
+                  <div
+                    className="w-[62px] h-[62px] rounded-full flex items-center justify-center font-extrabold text-white text-[22px] border-2 border-white shadow-md shrink-0"
+                    style={{
+                      background: `linear-gradient(145deg, hsl(${getAvatarHue(user.id)} 65% 52%), hsl(${getAvatarHue(user.id)} 70% 34%))`,
+                    }}
+                  >
+                    {getAvatarInitial(user.name, user.id)}
+                  </div>
+                </AvatarFrame>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-extrabold text-[19px] text-[var(--ink)] truncate">{user.name}</span>
@@ -361,6 +391,229 @@ export function SettingsDialog({
               />
               {isTeam && <span className="text-[11.5px] font-medium text-[var(--mute)]">{t.settingsTeamReadonly}</span>}
             </label>
+          </section>
+
+          {/* HD Animated Avatar Border / Frame Picker */}
+          <section className="xz-glass rounded-[28px] p-5 sm:p-6 flex flex-col gap-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-[0.1em] text-[var(--brand)]">
+                <Sparkles className="w-4 h-4" />
+                {t.settingsFrameSection}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['all', lang === 'en' ? 'All' : 'Semua'],
+                    ['exclusive', lang === 'en' ? 'Exclusive' : 'Eksklusif'],
+                    ['cowo', 'Cowo'],
+                    ['cewe', 'Cewe'],
+                  ] as const
+                ).map(([tabKey, tabLabel]) => (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => setFrameTab(tabKey)}
+                    className={`px-3 py-1 rounded-full text-[11px] font-extrabold transition cursor-pointer ${
+                      frameTab === tabKey
+                        ? 'bg-[#00684a] text-white shadow-sm'
+                        : 'bg-white/75 text-[var(--ink-soft)] hover:bg-white'
+                    }`}
+                  >
+                    {tabLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="text-[12.5px] text-[var(--mute)] leading-relaxed">{t.settingsFrameHint}</p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 pt-1">
+              {AVATAR_FRAMES.filter((def) => {
+                if (frameTab === 'all') return true;
+                if (frameTab === 'exclusive') return def.category === 'exclusive' || def.category === 'none';
+                return def.gender === frameTab;
+              }).map((def) => {
+                const allowed = canUseAvatarFrame(user.role, def.id);
+                const selected = frame === def.id;
+                const isExclusiveOwned = allowed && def.category === 'exclusive';
+                return (
+                  <button
+                    key={def.id}
+                    type="button"
+                    disabled={!allowed}
+                    aria-pressed={selected}
+                    onClick={() => allowed && setFrame(def.id)}
+                    className={`relative rounded-2xl p-3 pt-6 flex flex-col items-center gap-3 border transition text-center ${
+                      selected
+                        ? 'bg-[#ecfdf5] border-[#00684a] ring-2 ring-[#00684a]/30 shadow-md cursor-pointer'
+                        : allowed
+                          ? 'bg-white/80 hover:bg-white border-white cursor-pointer'
+                          : 'bg-slate-200/55 border-slate-300/60 opacity-60 cursor-not-allowed'
+                    }`}
+                  >
+                    {selected && (
+                      <span className="absolute top-2 right-2 w-5 h-5 rounded-full bg-[#00684a] text-white flex items-center justify-center shadow">
+                        <Check className="w-3 h-3" />
+                      </span>
+                    )}
+                    {!allowed && (
+                      <span className="absolute top-2 right-2 w-5 h-5 rounded-full bg-slate-700/85 text-white flex items-center justify-center shadow">
+                        <Lock className="w-3 h-3" />
+                      </span>
+                    )}
+                    {def.gender && (
+                      <span
+                        className={`absolute top-2 left-2 px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-wider ${
+                          def.gender === 'cowo'
+                            ? 'bg-sky-100 text-sky-800 border border-sky-200'
+                            : 'bg-pink-100 text-pink-800 border border-pink-200'
+                        }`}
+                      >
+                        {def.gender}
+                      </span>
+                    )}
+                    <div className="py-2">
+                      <AvatarFrame frameId={def.id} size={46}>
+                        <div
+                          className="w-[46px] h-[46px] rounded-full flex items-center justify-center text-white font-extrabold text-[15px] shadow-inner border border-white/70"
+                          style={{
+                            background: `linear-gradient(145deg, hsl(${getAvatarHue(user.id)} 65% 52%), hsl(${getAvatarHue(user.id)} 70% 34%))`,
+                          }}
+                        >
+                          {getAvatarInitial(user.name, user.id)}
+                        </div>
+                      </AvatarFrame>
+                    </div>
+                    <div className="min-w-0 w-full">
+                      <div className="text-[12px] font-extrabold text-[var(--ink)] truncate">{def.label}</div>
+                      <div className="text-[10.5px] font-semibold text-[var(--mute)] truncate mt-0.5">
+                        {isExclusiveOwned
+                          ? t.settingsFrameSavedBadge
+                          : !allowed
+                            ? def.exclusiveRole === 'OWNER'
+                              ? 'OWNER'
+                              : 'KANAN/KIRI'
+                            : lang === 'en'
+                              ? def.subtitleEn
+                              : def.subtitleId}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Chat Bubble Color Theme Picker */}
+          {onChangeChatColorTheme && (
+            <section className="xz-glass rounded-[28px] p-5 sm:p-6 flex flex-col gap-3.5">
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-[0.1em] text-[var(--brand)]">
+                <Palette className="w-4 h-4" />
+                {lang === 'en' ? 'Chat Bubble Color Theme' : 'Warna Gelembung Chat'}
+              </div>
+              <p className="text-[12.5px] text-[var(--mute)] leading-relaxed">
+                {lang === 'en'
+                  ? 'Personalize your outgoing chat bubbles with your favorite gradient color.'
+                  : 'Ganti warna gelembung pesan keluar agar tampilan obrolan tidak hanya hijau.'}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {CHAT_COLOR_THEMES.map((th) => {
+                  const active = chatColorTheme === th.id;
+                  return (
+                    <button
+                      key={th.id}
+                      type="button"
+                      onClick={() => onChangeChatColorTheme(th.id as ChatColorThemeId)}
+                      className={`flex items-center gap-2.5 px-3 py-2.5 rounded-2xl border transition cursor-pointer ${
+                        active
+                          ? 'bg-[#ecfdf5] border-[#00684a] ring-2 ring-[#00684a]/25 shadow-sm'
+                          : 'bg-white/75 hover:bg-white border-white'
+                      }`}
+                    >
+                      <span
+                        className="w-7 h-7 rounded-full shrink-0 border border-white shadow flex items-center justify-center text-white"
+                        style={{ background: th.swatch }}
+                      >
+                        {active && <Check className="w-3.5 h-3.5" />}
+                      </span>
+                      <span className="text-[12.5px] font-extrabold text-[var(--ink)] truncate">{th.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Custom Chat Wallpaper Section */}
+          <section className="xz-glass rounded-[28px] p-5 sm:p-6 flex flex-col gap-3.5">
+            <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-[0.1em] text-[var(--brand)]">
+              <ImagePlus className="w-4 h-4" />
+              {t.settingsWallpaperSection}
+            </div>
+            <p className="text-[12.5px] text-[var(--mute)] leading-relaxed">{t.settingsWallpaperHint}</p>
+            <div className="flex flex-col sm:flex-row gap-4 items-stretch sm:items-center">
+              <div
+                className="relative w-full sm:w-44 h-28 rounded-2xl overflow-hidden border border-white shadow-inner shrink-0"
+                style={{
+                  background: wallpaperUrl
+                    ? `url(${wallpaperUrl}) center / cover no-repeat`
+                    : 'linear-gradient(180deg, #0b5d47 0%, #22b7c4 62%, #b6e3ff 100%)',
+                }}
+              >
+                {wallpaperUrl && (
+                  <div
+                    className="absolute inset-0 bg-[#041d17]"
+                    style={{ opacity: Math.min(0.75, Math.max(0, wallpaperDim ?? 0.25)) }}
+                  />
+                )}
+              </div>
+              <div className="flex-1 flex flex-col gap-3">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    ref={wallpaperInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (file && onSelectWallpaper) onSelectWallpaper(file);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => wallpaperInputRef.current?.click()}
+                    className="xz-btn-primary px-4 min-h-[42px] rounded-2xl text-[13px] font-bold inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <ImagePlus className="w-4 h-4" />
+                    {t.settingsWallpaperUpload}
+                  </button>
+                  {wallpaperUrl && onResetWallpaper && (
+                    <button
+                      type="button"
+                      onClick={onResetWallpaper}
+                      className="px-4 min-h-[42px] rounded-2xl bg-white/80 hover:bg-white text-[13px] font-bold text-[var(--ink-soft)] inline-flex items-center gap-2 cursor-pointer border border-white"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      {t.settingsWallpaperReset}
+                    </button>
+                  )}
+                </div>
+                {wallpaperUrl && onChangeWallpaperDim && (
+                  <label className="grid gap-1 text-[12px] font-bold text-[var(--ink-soft)]">
+                    <span>
+                      {t.settingsWallpaperDim}: {Math.round((wallpaperDim ?? 0.25) * 100)}%
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={75}
+                      value={Math.round((wallpaperDim ?? 0.25) * 100)}
+                      onChange={(e) => onChangeWallpaperDim(Number(e.target.value) / 100)}
+                      className="accent-[#00684a] cursor-pointer"
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
           </section>
 
           {/* Language Switcher Section */}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownCircle,
   ArrowUpCircle,
+  BadgeCheck,
   Bot,
   Check,
   Crown,
@@ -19,6 +20,7 @@ import {
   TEAM_META,
   getAvatarHue,
   getAvatarInitial,
+  isOfficialGroupId,
   validateContactSearchId,
 } from '../utils/chatLogic';
 import { I18N } from '../utils/i18n';
@@ -434,7 +436,17 @@ export function GroupInfoDialog({
               <Users className="w-5 h-5" />
             </span>
             <div className="min-w-0">
-              <h3 className="text-[18px] font-extrabold text-[var(--ink)] truncate">{group.name}</h3>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h3 className="text-[18px] font-extrabold text-[var(--ink)] truncate">{group.name}</h3>
+                {(group.isOfficial || isOfficialGroupId(group.groupId)) && (
+                  <span className="inline-flex items-center gap-1 shrink-0">
+                    <span className="px-1.5 py-0.5 rounded-full bg-[#e0f2fe] border border-[#0284c7]/35 text-[#0369a1] text-[9px] font-extrabold tracking-wider">
+                      OFFICIAL
+                    </span>
+                    <BadgeCheck className="w-4 h-4 text-sky-500 fill-sky-100 shrink-0" aria-label="Verified Official" />
+                  </span>
+                )}
+              </div>
               <div className="text-[12px] font-mono-id text-[var(--mute)]">
                 {t.groupMembersCount(group.members.length)} · {group.botEnabled ? t.botActiveShort : t.botOffShort}
               </div>
@@ -821,16 +833,18 @@ export function GroupInfoDialog({
           </div>
         </div>
 
-        {/* Leave Group */}
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void runAction({ subAction: 'leave' })}
-          className="mt-1 min-h-[44px] rounded-2xl bg-[#ffe3e8]/90 hover:bg-[#fecdd3] text-[#9f1239] text-[13px] font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <LogOut className="w-4 h-4" />
-          {t.groupLeaveBtn}
-        </button>
+        {/* Leave Group (hidden for permanent XZ OFFICIAL broadcast channel) */}
+        {!group.isOfficial && !isOfficialGroupId(group.groupId) && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void runAction({ subAction: 'leave' })}
+            className="mt-1 min-h-[44px] rounded-2xl bg-[#ffe3e8]/90 hover:bg-[#fecdd3] text-[#9f1239] text-[13px] font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            {t.groupLeaveBtn}
+          </button>
+        )}
       </div>
     </div>
   );

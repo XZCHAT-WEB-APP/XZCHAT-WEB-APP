@@ -1,11 +1,352 @@
-import type { AiModelId, AiModelOption, StickerPlayState, TeamRole } from '../types/xzchat';
+import type { AiModelId, AiModelOption, AvatarFrameId, StickerPlayState, TeamRole } from '../types/xzchat';
 
 export const BOT_ID = 'XZURE_AI';
 export const SYSTEM_BOT_ID = '0';
 export const DEFAULT_BOT_NAME = 'XZURE AI';
 export const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb9G6D71yT2AUCr8ey2c';
-export const MAX_FILE_BYTES = 50 * 1024 * 1024;
+export const OFFICIAL_GROUP_ID = 'grp_xz_official';
+export const OFFICIAL_GROUP_NAME = 'XZ OFFICIAL';
+export const MAX_FILE_BYTES = 300 * 1024 * 1024;
+export const MAX_MEDIA_RELAY_BYTES = 10 * 1024 * 1024;
+export const MAX_SERVER_MEDIA_RELAY_BYTES = 25 * 1024 * 1024;
 export const MAX_STICKER_BYTES = 20 * 1024 * 1024;
+
+export interface AvatarFrameDef {
+  id: AvatarFrameId;
+  label: string;
+  exclusiveRole?: 'OWNER' | 'TEAM_HAND';
+  category: 'exclusive' | 'member' | 'none';
+  gender?: 'cowo' | 'cewe';
+  hasCrown?: boolean;
+  accent: string;
+  subtitleId: string;
+  subtitleEn: string;
+}
+
+export const AVATAR_FRAMES: AvatarFrameDef[] = [
+  {
+    id: 'none',
+    label: 'Tanpa Bingkai',
+    category: 'none',
+    accent: '#94a3b8',
+    subtitleId: 'Tampilan avatar bersih',
+    subtitleEn: 'Clean avatar look',
+  },
+  {
+    id: 'royal_gold',
+    label: 'Royal Gold',
+    exclusiveRole: 'OWNER',
+    category: 'exclusive',
+    hasCrown: true,
+    accent: '#f59e0b',
+    subtitleId: 'Eksklusif Owner · Aura Emas Beranimasi',
+    subtitleEn: 'Owner Exclusive · Animated Gold Aura',
+  },
+  {
+    id: 'elite_blue',
+    label: 'Futuristic Elite Blue',
+    exclusiveRole: 'TEAM_HAND',
+    category: 'exclusive',
+    accent: '#0ea5e9',
+    subtitleId: 'Eksklusif Tangan Kanan & Kiri · Aura Siber',
+    subtitleEn: 'Right & Left Hand Exclusive · Cyber Aura',
+  },
+  {
+    id: 'elite_red',
+    label: 'Futuristic Elite Red',
+    exclusiveRole: 'TEAM_HAND',
+    category: 'exclusive',
+    accent: '#ef4444',
+    subtitleId: 'Eksklusif Tangan Kanan & Kiri · Aura Merah',
+    subtitleEn: 'Right & Left Hand Exclusive · Crimson Aura',
+  },
+  // 6 COWO (Ornate, animated, glowing, crownless)
+  {
+    id: 'cyber_cyan',
+    label: 'Cyber Wing',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#06b6d4',
+    subtitleId: 'Cowo · Sayap siber neon beranimasi',
+    subtitleEn: 'Male · Animated neon cyber wings',
+  },
+  {
+    id: 'obsidian_neon',
+    label: 'Obsidian Hex',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#8b5cf6',
+    subtitleId: 'Cowo · Perisai obsidian ungu berkilau',
+    subtitleEn: 'Male · Glowing violet obsidian hex',
+  },
+  {
+    id: 'crimson_blade',
+    label: 'Crimson Blade',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#f43f5e',
+    subtitleId: 'Cowo · Bilah baja merah berenergi',
+    subtitleEn: 'Male · Forged crimson steel blades',
+  },
+  {
+    id: 'emerald_aura',
+    label: 'Emerald Guard',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#10b981',
+    subtitleId: 'Cowo · Aura zamrud pelindung berputar',
+    subtitleEn: 'Male · Spinning emerald guardian aura',
+  },
+  {
+    id: 'solar_phoenix',
+    label: 'Solar Phoenix',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#f97316',
+    subtitleId: 'Cowo · Sayap api surya keemasan',
+    subtitleEn: 'Male · Golden solar phoenix wings',
+  },
+  {
+    id: 'frost_crystal',
+    label: 'Frost Shard',
+    category: 'member',
+    gender: 'cowo',
+    accent: '#38bdf8',
+    subtitleId: 'Cowo · Kristal es glasial berkilau',
+    subtitleEn: 'Male · Shimmering glacial ice shards',
+  },
+  // 6 CEWE (Ornate, animated, glowing, crownless)
+  {
+    id: 'sakura_bloom',
+    label: 'Sakura Silk',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#f472b6',
+    subtitleId: 'Cewe · Kelopak sakura & pita sutra',
+    subtitleEn: 'Female · Sakura petals & silk ribbon',
+  },
+  {
+    id: 'rose_quartz',
+    label: 'Rose Quartz',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#fb7185',
+    subtitleId: 'Cewe · Kilau mawar emas lembut',
+    subtitleEn: 'Female · Soft rose gold crystal glow',
+  },
+  {
+    id: 'aurora_prism',
+    label: 'Aurora Star',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#a78bfa',
+    subtitleId: 'Cewe · Bintang aurora prismatik',
+    subtitleEn: 'Female · Prismatic aurora starlight',
+  },
+  {
+    id: 'ocean_wave',
+    label: 'Ocean Pearl',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#0ea5e9',
+    subtitleId: 'Cewe · Mutiara ombak biru berkilau',
+    subtitleEn: 'Female · Sparkling ocean pearl wave',
+  },
+  {
+    id: 'violet_velvet',
+    label: 'Violet Velvet',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#c084fc',
+    subtitleId: 'Cewe · Pita beludru ungu & mawar',
+    subtitleEn: 'Female · Velvet violet rose ribbon',
+  },
+  {
+    id: 'silver_wing',
+    label: 'Angel Silver',
+    category: 'member',
+    gender: 'cewe',
+    accent: '#cbd5e1',
+    subtitleId: 'Cewe · Sayap bulu perak bercahaya',
+    subtitleEn: 'Female · Glowing silver angel wings',
+  },
+];
+
+export const VALID_AVATAR_FRAME_IDS = new Set<string>([
+  ...AVATAR_FRAMES.map((f) => f.id),
+  'amber_rune',
+]);
+
+export function isHiddenTeamId(id?: string | null): boolean {
+  const s = String(id || '').trim();
+  return s === '1' || s === '2' || s === '3';
+}
+
+export function canUseAvatarFrame(role: TeamRole, frameId: string | undefined | null): boolean {
+  if (!frameId || frameId === 'none') return true;
+  if (frameId === 'amber_rune') return true;
+  const def = AVATAR_FRAMES.find((f) => f.id === frameId);
+  if (!def) return false;
+  if (def.exclusiveRole === 'OWNER') return role === 'OWNER';
+  if (def.exclusiveRole === 'TEAM_HAND') return role === 'TANGAN_KANAN' || role === 'TANGAN_KIRI';
+  return true;
+}
+
+export function getDefaultAvatarFrame(role: TeamRole): AvatarFrameId {
+  if (role === 'OWNER') return 'royal_gold';
+  if (role === 'TANGAN_KANAN') return 'elite_blue';
+  if (role === 'TANGAN_KIRI') return 'elite_red';
+  return 'none';
+}
+
+export function resolveEffectiveAvatarFrame(
+  role: TeamRole,
+  chosen?: string | null
+): AvatarFrameId {
+  if (chosen && canUseAvatarFrame(role, chosen)) {
+    return chosen as AvatarFrameId;
+  }
+  return getDefaultAvatarFrame(role);
+}
+
+export function getAvatarFrameMeta(frameId?: string | null): AvatarFrameDef {
+  return AVATAR_FRAMES.find((f) => f.id === frameId) || AVATAR_FRAMES[0];
+}
+
+export interface ChatColorThemeDef {
+  id: string;
+  label: string;
+  swatch: string;
+  bg: string;
+  border: string;
+  shadow: string;
+  ink: string;
+}
+
+export const CHAT_COLOR_THEMES: ChatColorThemeDef[] = [
+  {
+    id: 'emerald',
+    label: 'Zamrud',
+    swatch: 'linear-gradient(135deg, #10a177, #00684a)',
+    bg: 'linear-gradient(165deg, #10a177, #00684a)',
+    border: 'rgba(167, 243, 208, 0.45)',
+    shadow: 'rgba(0, 78, 55, 0.6)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'ocean',
+    label: 'Samudra',
+    swatch: 'linear-gradient(135deg, #1686f0, #0560c4)',
+    bg: 'linear-gradient(165deg, #1686f0, #0560c4)',
+    border: 'rgba(186, 230, 253, 0.45)',
+    shadow: 'rgba(2, 58, 122, 0.65)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'violet',
+    label: 'Aurora Ungu',
+    swatch: 'linear-gradient(135deg, #8b5cf6, #5b21b6)',
+    bg: 'linear-gradient(165deg, #8b5cf6, #5b21b6)',
+    border: 'rgba(221, 214, 254, 0.45)',
+    shadow: 'rgba(76, 29, 149, 0.62)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'rose',
+    label: 'Mawar',
+    swatch: 'linear-gradient(135deg, #ec4899, #be185d)',
+    bg: 'linear-gradient(165deg, #ec4899, #be185d)',
+    border: 'rgba(251, 207, 232, 0.45)',
+    shadow: 'rgba(131, 24, 67, 0.6)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'amber',
+    label: 'Emas Senja',
+    swatch: 'linear-gradient(135deg, #f59e0b, #b45309)',
+    bg: 'linear-gradient(165deg, #f59e0b, #b45309)',
+    border: 'rgba(254, 240, 138, 0.5)',
+    shadow: 'rgba(120, 53, 15, 0.58)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'crimson',
+    label: 'Ruby',
+    swatch: 'linear-gradient(135deg, #ef4444, #991b1b)',
+    bg: 'linear-gradient(165deg, #ef4444, #991b1b)',
+    border: 'rgba(254, 202, 202, 0.45)',
+    shadow: 'rgba(127, 29, 29, 0.62)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'cyan',
+    label: 'Siber Sian',
+    swatch: 'linear-gradient(135deg, #06b6d4, #0e7490)',
+    bg: 'linear-gradient(165deg, #06b6d4, #0e7490)',
+    border: 'rgba(165, 243, 252, 0.48)',
+    shadow: 'rgba(14, 116, 144, 0.62)',
+    ink: '#ffffff',
+  },
+  {
+    id: 'slate',
+    label: 'Obsidian',
+    swatch: 'linear-gradient(135deg, #334155, #0f172a)',
+    bg: 'linear-gradient(165deg, #334155, #0f172a)',
+    border: 'rgba(148, 163, 184, 0.42)',
+    shadow: 'rgba(15, 23, 42, 0.68)',
+    ink: '#f8fafc',
+  },
+];
+
+export function getChatColorTheme(id?: string | null): ChatColorThemeDef {
+  return CHAT_COLOR_THEMES.find((t) => t.id === id) || CHAT_COLOR_THEMES[0];
+}
+
+export interface StoryFilterDef {
+  id: string;
+  label: string;
+  css: string;
+}
+
+export const STORY_FILTERS: StoryFilterDef[] = [
+  { id: 'normal', label: 'Normal', css: 'none' },
+  { id: 'vivid', label: 'Vivid', css: 'saturate(1.42) contrast(1.08)' },
+  { id: 'cinematic', label: 'Sinema', css: 'contrast(1.16) saturate(0.88) brightness(0.96) sepia(0.12)' },
+  { id: 'noir', label: 'Noir B&W', css: 'grayscale(1) contrast(1.22)' },
+  { id: 'golden', label: 'Golden', css: 'sepia(0.32) saturate(1.38) brightness(1.05)' },
+  { id: 'cyberpunk', label: 'Cyber', css: 'hue-rotate(28deg) saturate(1.55) contrast(1.12)' },
+  { id: 'rose', label: 'Rose', css: 'sepia(0.18) hue-rotate(308deg) saturate(1.32) brightness(1.03)' },
+  { id: 'emerald_mist', label: 'Zamrud', css: 'hue-rotate(115deg) saturate(1.18) brightness(1.02)' },
+  { id: 'retro', label: 'Retro', css: 'sepia(0.42) contrast(0.92) brightness(1.04) saturate(0.85)' },
+  { id: 'frost', label: 'Frost', css: 'hue-rotate(178deg) saturate(0.92) brightness(1.08) contrast(1.06)' },
+  { id: 'sunset', label: 'Senja', css: 'sepia(0.28) hue-rotate(-14deg) saturate(1.52) contrast(1.08)' },
+  { id: 'contrast', label: 'Tajam', css: 'contrast(1.32) saturate(1.18) brightness(1.02)' },
+];
+
+export function getStoryFilterCss(id?: string | null): string {
+  return STORY_FILTERS.find((f) => f.id === id)?.css || 'none';
+}
+
+export interface StoryMusicTrackDef {
+  id: string;
+  title: string;
+  mood: string;
+  bpm: number;
+  notes: number[];
+  wave: 'sine' | 'triangle' | 'sawtooth' | 'square';
+}
+
+export const STORY_MUSIC_TRACKS: StoryMusicTrackDef[] = [
+  { id: 'none', title: 'Tanpa Musik', mood: 'Hening / Audio asli', bpm: 0, notes: [], wave: 'sine' },
+  { id: 'emerald_pulse', title: 'Emerald Pulse', mood: 'Chill Synth', bpm: 108, notes: [261.6, 329.6, 392.0, 493.9], wave: 'triangle' },
+  { id: 'synthwave', title: 'Neon Synthwave', mood: 'Retro Night', bpm: 118, notes: [220.0, 261.6, 329.6, 392.0], wave: 'sawtooth' },
+  { id: 'lofi_chill', title: 'Lo-Fi Study', mood: 'Calm Beats', bpm: 84, notes: [293.7, 349.2, 440.0, 523.3], wave: 'sine' },
+  { id: 'night_city', title: 'Midnight Drive', mood: 'Deep Ambient', bpm: 96, notes: [196.0, 246.9, 293.7, 392.0], wave: 'triangle' },
+  { id: 'sunset_groove', title: 'Sunset Groove', mood: 'Warm Tropical', bpm: 112, notes: [329.6, 392.0, 493.9, 587.3], wave: 'sine' },
+  { id: 'soft_piano', title: 'Soft Clouds', mood: 'Dreamy Keys', bpm: 76, notes: [261.6, 293.7, 329.6, 392.0], wave: 'sine' },
+  { id: 'cyber_drift', title: 'Cyber Drift', mood: 'Energetic Bass', bpm: 128, notes: [164.8, 196.0, 246.9, 329.6], wave: 'sawtooth' },
+  { id: 'acoustic_breeze', title: 'Morning Breeze', mood: 'Light Acoustic', bpm: 92, notes: [349.2, 440.0, 523.3, 659.3], wave: 'triangle' },
+];
 
 export const AI_MODELS: AiModelOption[] = [
   { id: 'gemini-3.5-flash-lite', label: 'Gemini Flash Lite', desc: 'Cepat & hemat (API Key standar)' },
@@ -20,9 +361,9 @@ export const AI_GREETING =
   'Saya adalah asisten AI resmi yang dikembangkan oleh [XZURE]. Tanyakan apa saja, minta bantuan menulis, menjelaskan kode, menerjemahkan, atau kirim foto untuk dianalisis.';
 
 export const TEAM_META: Record<string, { name: string; role: TeamRole; roleLabel: string; dailyLimit: number }> = {
-  '1': { name: 'XZURE', role: 'OWNER', roleLabel: 'OWNER', dailyLimit: -1 },
-  '2': { name: 'BLUE', role: 'TANGAN_KANAN', roleLabel: 'TANGAN KANAN', dailyLimit: 300 },
-  '3': { name: 'RED', role: 'TANGAN_KIRI', roleLabel: 'TANGAN KIRI', dailyLimit: 300 },
+  '1': { name: 'OWNER', role: 'OWNER', roleLabel: 'OWNER', dailyLimit: -1 },
+  '2': { name: 'TANGAN KANAN', role: 'TANGAN_KANAN', roleLabel: 'TANGAN KANAN', dailyLimit: 300 },
+  '3': { name: 'TANGAN KIRI', role: 'TANGAN_KIRI', roleLabel: 'TANGAN KIRI', dailyLimit: 300 },
 };
 
 export const ROLE_LIMITS: Record<TeamRole, number> = {
@@ -56,6 +397,10 @@ export function isValidUserId(raw: string): boolean {
 
 export function isGroupId(id: string | null | undefined): boolean {
   return typeof id === 'string' && id.startsWith('grp_');
+}
+
+export function isOfficialGroupId(id: string | null | undefined): boolean {
+  return id === OFFICIAL_GROUP_ID;
 }
 
 /**
@@ -159,14 +504,24 @@ export function canSendInGroup(params: {
   userId: string;
   userRole: TeamRole;
   group: {
+    groupId?: string;
     ownerId: string;
     admins: string[];
     onlyAdminChat?: boolean;
     mutedIds?: string[];
     allowedIds?: string[];
+    isOfficial?: boolean;
   };
-}): { allowed: true } | { allowed: false; reason: 'only_admin' | 'muted' } {
+}): { allowed: true } | { allowed: false; reason: 'only_admin' | 'muted' | 'official_only' } {
   const { userId, userRole, group } = params;
+  const isOfficial = Boolean(group.isOfficial || group.groupId === OFFICIAL_GROUP_ID);
+  if (isOfficial) {
+    if (userRole === 'OWNER' || userRole === 'TANGAN_KANAN' || userRole === 'TANGAN_KIRI') {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: 'official_only' };
+  }
+
   const isPrivileged =
     userId === group.ownerId || userRole === 'OWNER' || group.admins.includes(userId);
   if (isPrivileged) return { allowed: true };
@@ -229,6 +584,7 @@ export function parseGroupBotCommand(
   | { cmd: 'adm'; target: 'all' | string[] }
   | { cmd: 'radm'; target: 'all' | string[] }
   | { cmd: 'rgb' }
+  | { cmd: 'rac' }
   | { cmd: 'ooa'; target: 'all' | string[] }
   | { cmd: 'uooa'; target: 'all' | string[] }
   | null {
@@ -254,6 +610,10 @@ export function parseGroupBotCommand(
 
   if (/^\.rgb(?:\s+gb|\s+grub|\s+grup)?$/i.test(trimmed)) {
     return { cmd: 'rgb' };
+  }
+
+  if (/^\.rac(?:\s+all|\s+gb|\s+chat)?$/i.test(trimmed)) {
+    return { cmd: 'rac' };
   }
 
   const multiCmdMatch = trimmed.match(/^\.(ho|ad|adm|radm|ooa|uooa)\s+(.+)$/i);
@@ -299,7 +659,10 @@ export function buildBotMenuText(lang: 'id' | 'en', botAllowAll: boolean): strin
       `   Example: .OOA ALL · .OOA ID 3 ID 2\n\n` +
       `9. .UOOA ALL / .UOOA ID <id...> (Owner/Admin)\n` +
       `   Unlock chat for everyone or allow/unmute ID(s).\n` +
-      `   Example: .UOOA ALL · .UOOA ID 3 ID 2`
+      `   Example: .UOOA ALL · .UOOA ID 3 ID 2\n\n` +
+      `10. .RAC (Owner/Admin)\n` +
+      `   Permanently clear ALL messages in this group for everyone.\n` +
+      `   Example: .RAC`
     );
   }
   return (
@@ -332,7 +695,10 @@ export function buildBotMenuText(lang: 'id' | 'en', botAllowAll: boolean): strin
     `   Contoh: .OOA ALL · .OOA ID 3 ID 2\n\n` +
     `9. .UOOA ALL / .UOOA ID <id...> (Owner/Admin)\n` +
     `   Buka kunci chat semua orang atau izinkan ID.\n` +
-    `   Contoh: .UOOA ALL · .UOOA ID 3 ID 2`
+    `   Contoh: .UOOA ALL · .UOOA ID 3 ID 2\n\n` +
+    `10. .RAC (Owner/Admin)\n` +
+    `   Hapus semua chat di grup ini secara permanen untuk semua orang.\n` +
+    `   Contoh: .RAC`
   );
 }
 

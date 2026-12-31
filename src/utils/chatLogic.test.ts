@@ -20,7 +20,17 @@ import {
   isGroupId,
   DEFAULT_AI_MODEL,
   MAX_FILE_BYTES,
+  MAX_SERVER_MEDIA_RELAY_BYTES,
+  OFFICIAL_GROUP_ID,
   SYSTEM_BOT_ID,
+  TEAM_META,
+  AVATAR_FRAMES,
+  canUseAvatarFrame,
+  resolveEffectiveAvatarFrame,
+  isHiddenTeamId,
+  CHAT_COLOR_THEMES,
+  STORY_FILTERS,
+  STORY_MUSIC_TRACKS,
 } from './chatLogic.ts';
 
 describe('XZChat ID & contact search rules', () => {
@@ -80,7 +90,8 @@ describe('XZChat roles, quotas, file cap, and model sanitization', () => {
     assert.equal(formatQuotaDisplay(250, 300, 'TANGAN_KANAN'), '250/300');
     assert.equal(formatQuotaDisplay(-5, 150, 'MEMBER'), '0/150');
 
-    assert.equal(MAX_FILE_BYTES, 50 * 1024 * 1024);
+    assert.equal(MAX_FILE_BYTES, 300 * 1024 * 1024);
+    assert.equal(MAX_SERVER_MEDIA_RELAY_BYTES, 25 * 1024 * 1024);
 
     assert.equal(getMaxCharsForRole('OWNER'), 1500);
     assert.equal(getMaxCharsForRole('TANGAN_KANAN'), 1500);
@@ -254,6 +265,8 @@ describe('XZChat group bot command parser & menu builder', () => {
 
     assert.deepEqual(parseGroupBotCommand('.RGB GB'), { cmd: 'rgb' });
     assert.deepEqual(parseGroupBotCommand('.rgb'), { cmd: 'rgb' });
+    assert.deepEqual(parseGroupBotCommand('.RAC'), { cmd: 'rac' });
+    assert.deepEqual(parseGroupBotCommand('.rac all'), { cmd: 'rac' });
 
     assert.deepEqual(parseGroupBotCommand('.OOA ALL'), { cmd: 'ooa', target: 'all' });
     assert.deepEqual(parseGroupBotCommand('.ooa id 3'), { cmd: 'ooa', target: ['3'] });
@@ -297,6 +310,23 @@ describe('XZChat group bot command parser & menu builder', () => {
     assert.deepEqual(canSendInGroup({ userId: '654321', userRole: 'MEMBER', group: singleMuted }), {
       allowed: true,
     });
+
+    const officialGrp = {
+      groupId: OFFICIAL_GROUP_ID,
+      ownerId: '1',
+      admins: ['1', '2', '3'],
+      isOfficial: true,
+      onlyAdminChat: true,
+      mutedIds: [],
+      allowedIds: ['482913'],
+    };
+    assert.deepEqual(canSendInGroup({ userId: '1', userRole: 'OWNER', group: officialGrp }), { allowed: true });
+    assert.deepEqual(canSendInGroup({ userId: '2', userRole: 'TANGAN_KANAN', group: officialGrp }), { allowed: true });
+    assert.deepEqual(canSendInGroup({ userId: '3', userRole: 'TANGAN_KIRI', group: officialGrp }), { allowed: true });
+    assert.deepEqual(canSendInGroup({ userId: '482913', userRole: 'MEMBER', group: officialGrp }), {
+      allowed: false,
+      reason: 'official_only',
+    });
   });
 
   it('ignores non-commands and malformed bot commands', () => {
@@ -316,12 +346,87 @@ describe('XZChat group bot command parser & menu builder', () => {
     const idAdmin = buildBotMenuText('id', false);
     assert.match(idAdmin, /Khusus Owner & Admin/);
     assert.match(idAdmin, /ID 0/);
-    for (const cmd of ['.BRAT', '.DARKTP', '.HO ID', '.AD ID', '.ADM ID', '.RADM ID', '.RGB GB', '.OOA', '.UOOA']) {
+    for (const cmd of ['.BRAT', '.DARKTP', '.HO ID', '.AD ID', '.ADM ID', '.RADM ID', '.RGB GB', '.OOA', '.UOOA', '.RAC']) {
       assert.equal(idAdmin.includes(cmd), true, `missing ${cmd}`);
     }
 
     const enAll = buildBotMenuText('en', true);
     assert.match(enAll, /All Members/);
     assert.match(enAll, /BOT ID 0/);
+    assert.equal(enAll.includes('.RAC'), true);
   });
 });
+
+describe('XZChat avatar frame RBAC locks & TEAM_META privacy', () => {
+  it('includes 16 frame entries (none + 3 exclusive + 12 crownless Cowo/Cewe member frames)', () => {
+    assert.equal(AVATAR_FRAMES.length, 16);
+    const memberFrames = AVATAR_FRAMES.filter((f) => f.category === 'member');
+    assert.equal(memberFrames.length, 12);
+    assert.equal(memberFrames.filter((f) => f.gender === 'cowo').length, 6);
+    assert.equal(memberFrames.filter((f) => f.gender === 'cewe').length, 6);
+    assert.equal(memberFrames.every((f) => !f.hasCrown), true);
+    assert.equal(AVATAR_FRAMES.filter((f) => f.exclusiveRole === 'OWNER').length, 1);
+    assert.equal(AVATAR_FRAMES.filter((f) => f.exclusiveRole === 'TEAM_HAND').length, 2);
+  });
+
+  it('strictly locks Royal Gold to OWNER and Elite Blue/Red to TANGAN_KANAN/TANGAN_KIRI', () => {
+    assert.equal(canUseAvatarFrame('OWNER', 'royal_gold'), true);
+    assert.equal(canUseAvatarFrame('OWNER', 'elite_blue'), false);
+    assert.equal(canUseAvatarFrame('OWNER', 'elite_red'), false);
+    assert.equal(canUseAvatarFrame('OWNER', 'cyber_cyan'), true);
+    assert.equal(canUseAvatarFrame('OWNER', 'none'), true);
+
+    assert.equal(canUseAvatarFrame('TANGAN_KANAN', 'elite_blue'), true);
+    assert.equal(canUseAvatarFrame('TANGAN_KANAN', 'elite_red'), true);
+    assert.equal(canUseAvatarFrame('TANGAN_KANAN', 'royal_gold'), false);
+    assert.equal(canUseAvatarFrame('TANGAN_KANAN', 'emerald_aura'), true);
+
+    assert.equal(canUseAvatarFrame('TANGAN_KIRI', 'elite_blue'), true);
+    assert.equal(canUseAvatarFrame('TANGAN_KIRI', 'elite_red'), true);
+    assert.equal(canUseAvatarFrame('TANGAN_KIRI', 'royal_gold'), false);
+
+    assert.equal(canUseAvatarFrame('MEMBER', 'royal_gold'), false);
+    assert.equal(canUseAvatarFrame('MEMBER', 'elite_blue'), false);
+    assert.equal(canUseAvatarFrame('MEMBER', 'elite_red'), false);
+    assert.equal(canUseAvatarFrame('MEMBER', 'cyber_cyan'), true);
+    assert.equal(canUseAvatarFrame('MEMBER', 'aurora_prism'), true);
+    assert.equal(canUseAvatarFrame('MEMBER', 'none'), true);
+  });
+
+  it('falls back to role default when unauthorized frame is requested', () => {
+    assert.equal(resolveEffectiveAvatarFrame('MEMBER', 'royal_gold'), 'none');
+    assert.equal(resolveEffectiveAvatarFrame('MEMBER', 'elite_blue'), 'none');
+    assert.equal(resolveEffectiveAvatarFrame('OWNER', 'elite_red'), 'royal_gold');
+    assert.equal(resolveEffectiveAvatarFrame('OWNER', 'cyber_cyan'), 'cyber_cyan');
+    assert.equal(resolveEffectiveAvatarFrame('TANGAN_KANAN', 'royal_gold'), 'elite_blue');
+    assert.equal(resolveEffectiveAvatarFrame('TANGAN_KIRI', 'royal_gold'), 'elite_red');
+  });
+
+  it('does not leak real Team login usernames in client TEAM_META', () => {
+    const serialized = JSON.stringify(TEAM_META).toUpperCase();
+    assert.equal(serialized.includes('XZURE'), false);
+    assert.equal(serialized.includes('"BLUE"'), false);
+    assert.equal(serialized.includes('"RED"'), false);
+  });
+});
+
+describe('XZChat privacy ID hiding, chat themes, and stories catalogs', () => {
+  it('identifies privileged Team IDs 1, 2, 3 as hidden from regular member search', () => {
+    assert.equal(isHiddenTeamId('1'), true);
+    assert.equal(isHiddenTeamId('2'), true);
+    assert.equal(isHiddenTeamId('3'), true);
+    assert.equal(isHiddenTeamId('0'), false);
+    assert.equal(isHiddenTeamId('482913'), false);
+    assert.equal(isHiddenTeamId('12345678'), false);
+  });
+
+  it('exposes 8 chat bubble color themes, 12 story filters, and 9 music options (none + 8 tracks)', () => {
+    assert.equal(CHAT_COLOR_THEMES.length, 8);
+    assert.equal(new Set(CHAT_COLOR_THEMES.map((t) => t.id)).size, 8);
+    assert.equal(STORY_FILTERS.length, 12);
+    assert.equal(new Set(STORY_FILTERS.map((f) => f.id)).size, 12);
+    assert.equal(STORY_MUSIC_TRACKS.length, 9);
+    assert.equal(STORY_MUSIC_TRACKS.some((m) => m.id === 'none'), true);
+  });
+});
+

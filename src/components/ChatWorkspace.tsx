@@ -1,19 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BadgeCheck,
+  Ban,
+  Bookmark,
   Bot,
   Camera,
+  Check,
   CheckCheck,
+  CircleDashed,
+  Copy,
   Edit3,
   FileText,
   Headphones,
   Image as ImageIcon,
+  KeyRound,
   Lock,
   LogOut,
   MapPin,
+  MessageCircle,
   MoreVertical,
   Paperclip,
+  Phone,
   Pin,
+  Play,
   Plus,
   Search,
   Send,
@@ -24,12 +34,16 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Video,
   BarChart3,
   X,
 } from 'lucide-react';
 import type {
   AiModelId,
   AppLang,
+  AvatarFrameId,
+  CallSignalData,
+  ChatColorThemeId,
   ChatMessage,
   ClientConfig,
   GroupInfo,
@@ -37,6 +51,7 @@ import type {
   RelayEvent,
   SavedContact,
   StickerLibraryItem,
+  StoryItem,
   UserProfile,
 } from '../types/xzchat';
 import {
@@ -46,6 +61,8 @@ import {
   DEFAULT_AI_MODEL,
   DEFAULT_BOT_NAME,
   MAX_FILE_BYTES,
+  MAX_SERVER_MEDIA_RELAY_BYTES,
+  OFFICIAL_GROUP_ID,
   SYSTEM_BOT_ID,
   TEAM_META,
   canSendInGroup,
@@ -54,15 +71,18 @@ import {
   generateUid,
   getAvatarHue,
   getAvatarInitial,
+  getChatColorTheme,
   getMaxCharsForRole,
   inferMime,
   isGroupId,
+  isOfficialGroupId,
   isVideoFile,
   parseGroupBotCommand,
+  resolveEffectiveAvatarFrame,
   validateContactSearchId,
 } from '../utils/chatLogic';
 import { I18N } from '../utils/i18n';
-import { apiFetch, ApiError } from '../utils/api';
+import { apiFetch, ApiError, fetchMediaBlob, uploadMediaBlob } from '../utils/api';
 import { blobToDataUrl, compressImageBlob, ensureStarterStickers, generateBratStickerBlob } from '../utils/demoSticker';
 import {
   computeChatSafetyCode,
@@ -80,7 +100,9 @@ import {
   saveStickerItem,
   saveThreadMessages,
 } from '../utils/vault';
+import { AvatarFrame } from './AvatarFrame';
 import { AiSparkIcon, RoleInlineLabel, XZLogo } from './BrandMark';
+import { CallOverlay, type ActiveCallSession } from './CallOverlay';
 import { CameraOverlay } from './CameraOverlay';
 import {
   AddContactDialog,
@@ -93,9 +115,11 @@ import {
 } from './Dialogs';
 import { CreateGroupDialog, GroupInfoDialog } from './GroupDialogs';
 import { MediaViewer } from './MediaViewer';
-import { MessageBubble } from './MessageBubble';
+import { MessageBubble, renderBoldText } from './MessageBubble';
 import { StickerDrawer } from './StickerDrawer';
+import { StoryComposerModal, StoryViewerModal, groupStoriesByAuthor, type StoryPublishResult } from './StoryModals';
 import { WhatsAppChannelCard } from './WhatsAppChannelCard';
+import { XPanelDialog } from './XPanelDialog';
 
 interface ChatWorkspaceProps {
   user: UserProfile;
@@ -194,8 +218,42 @@ export function ChatWorkspace({
   const [addContactOpen, setAddContactOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const [xPanelOpen, setXPanelOpen] = useState(false);
+  const [pinnedModalOpen, setPinnedModalOpen] = useState(false);
+  const [customPinnedModal, setCustomPinnedModal] = useState<{
+    text: string;
+    byId: string;
+    at: number;
+    msgId?: string;
+  } | null>(null);
+  const [copiedPin, setCopiedPin] = useState(false);
   const [saveContactTarget, setSaveContactTarget] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [wallpaperUrl, setWallpaperUrl] = useState('');
+  const [wallpaperDim, setWallpaperDim] = useState(0.25);
+  const [chatColorTheme, setChatColorTheme] = useState<ChatColorThemeId>(() => {
+    try {
+      const saved = window.localStorage.getItem(`xz_chat_color_${user.id}`);
+      if (saved) return saved as ChatColorThemeId;
+    } catch {
+      // ignore storage errors
+    }
+    return 'emerald';
+  });
+  const [blockedIds, setBlockedIds] = useState<string[]>(() =>
+    Array.isArray(user.blockedIds) ? user.blockedIds : []
+  );
+  const [sidebarTab, setSidebarTab] = useState<'chat' | 'story'>('chat');
+  const [stories, setStories] = useState<StoryItem[]>([]);
+  const [storyComposerOpen, setStoryComposerOpen] = useState(false);
+  const [storyViewerAuthorId, setStoryViewerAuthorId] = useState<string | null>(null);
+  const [storyMediaUrls, setStoryMediaUrls] = useState<Record<string, string>>({});
+  const [botThinkingGroupId, setBotThinkingGroupId] = useState<string | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [incomingCallSignal, setIncomingCallSignal] = useState<{
+    fromId: string;
+    signal: CallSignalData;
+  } | null>(null);
   const [stickerOpen, setStickerOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [shareContactOpen, setShareContactOpen] = useState(false);
@@ -211,6 +269,8 @@ export function ChatWorkspace({
 
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef<number | null>(null);
+  const storyMediaUrlsRef = useRef<Record<string, string>>({});
+  storyMediaUrlsRef.current = storyMediaUrls;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFileKindRef = useRef<'media' | 'audio' | 'file'>('media');
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -219,6 +279,15 @@ export function ChatWorkspace({
   const typingClearTimerRef = useRef<number | null>(null);
   const currentPeerRef = useRef<string | null>(null);
   currentPeerRef.current = currentPeerId;
+  const groupsRef = useRef<GroupInfo[]>([]);
+  groupsRef.current = groups;
+  const contactsRef = useRef<SavedContact[]>([]);
+  contactsRef.current = contacts;
+  const storyGroups = useMemo(() => groupStoriesByAuthor(stories, user.id), [stories, user.id]);
+  const unseenStoryGroupCount = useMemo(
+    () => storyGroups.filter((g) => g.hasUnseen && g.authorId !== user.id).length,
+    [storyGroups, user.id]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -235,13 +304,16 @@ export function ChatWorkspace({
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [loadedThreads, cachedContacts, savedModel, savedEnter, starterLib] = await Promise.all([
-        loadAllThreads(user.id),
-        loadContactsCache(user.id),
-        loadPref<AiModelId>(user.id, 'aiModel', DEFAULT_AI_MODEL),
-        loadPref<boolean>(user.id, 'enterToSend', true),
-        ensureStarterStickers(user.id),
-      ]);
+      const [loadedThreads, cachedContacts, savedModel, savedEnter, savedDim, savedWpBlob, starterLib] =
+        await Promise.all([
+          loadAllThreads(user.id),
+          loadContactsCache(user.id),
+          loadPref<AiModelId>(user.id, 'aiModel', DEFAULT_AI_MODEL),
+          loadPref<boolean>(user.id, 'enterToSend', true),
+          loadPref<number>(user.id, 'wallpaperDim', 0.25),
+          loadMediaBlob(user.id, 'pref:wallpaper'),
+          ensureStarterStickers(user.id),
+        ]);
       if (cancelled) return;
 
       if (cachedContacts.length > 0) {
@@ -266,18 +338,32 @@ export function ChatWorkspace({
       setThreads(loadedThreads);
       setAiModel(savedModel);
       setEnterToSend(savedEnter);
+      setWallpaperDim(typeof savedDim === 'number' ? savedDim : 0.25);
+      if (savedWpBlob && savedWpBlob.size > 0) {
+        const wpObjUrl = URL.createObjectURL(savedWpBlob);
+        setWallpaperUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return wpObjUrl;
+        });
+      }
       setStickers(starterLib);
 
       try {
-        const [contactsRes, groupsRes] = await Promise.all([
+        const [contactsRes, groupsRes, blockedRes, storiesRes] = await Promise.all([
           apiFetch<{ contacts: SavedContact[] }>('/api/contacts'),
           apiFetch<{ groups: GroupInfo[] }>('/api/groups'),
+          apiFetch<{ blockedIds: string[] }>('/api/contacts/blocked').catch(() => ({
+            blockedIds: Array.isArray(user.blockedIds) ? user.blockedIds : [],
+          })),
+          apiFetch<{ stories: StoryItem[] }>('/api/stories').catch(() => ({ stories: [] })),
         ]);
         if (!cancelled) {
           const nextContacts = contactsRes.contacts || [];
           setContacts(nextContacts);
           void saveContactsCache(user.id, nextContacts);
           setGroups(groupsRes.groups || []);
+          setBlockedIds(Array.isArray(blockedRes.blockedIds) ? blockedRes.blockedIds : []);
+          setStories(Array.isArray(storiesRes.stories) ? storiesRes.stories : []);
         }
       } catch {
         // ignore offline fallback using cachedContacts
@@ -288,14 +374,129 @@ export function ChatWorkspace({
     };
   }, [user.id]);
 
+  // Keep blockedIds in sync when user profile refreshes
+  useEffect(() => {
+    if (Array.isArray(user.blockedIds)) {
+      setBlockedIds(user.blockedIds);
+    }
+  }, [user.blockedIds]);
+
+  // Refresh stories periodically (every 45s) & lazily load media blobs when viewing
+  const refreshStories = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ stories: StoryItem[] }>('/api/stories');
+      if (Array.isArray(res.stories)) setStories(res.stories);
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshStories();
+    }, 45000);
+    return () => window.clearInterval(timer);
+  }, [refreshStories]);
+
+  useEffect(() => {
+    if (storyViewerAuthorId === null || stories.length === 0) return;
+    let active = true;
+    const idsToLoad = new Set<string>();
+    for (const st of stories) {
+      if (st.mediaId && !storyMediaUrlsRef.current[st.mediaId]) idsToLoad.add(st.mediaId);
+      if (st.musicMediaId && !storyMediaUrlsRef.current[st.musicMediaId]) idsToLoad.add(st.musicMediaId);
+    }
+    idsToLoad.forEach((mid) => {
+      void fetchMediaBlob(mid).then((blob) => {
+        if (!active || !blob) return;
+        const url = URL.createObjectURL(blob);
+        setStoryMediaUrls((prev) => (prev[mid] ? prev : { ...prev, [mid]: url }));
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [storyViewerAuthorId, stories]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(storyMediaUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
+
   // Apply incoming relay messages (1:1 and group + SYSTEM_BOT) from server
   const applyIncomingEvents = useCallback(
     async (events: RelayEvent[]) => {
       if (events.length === 0) return;
 
+      // Dispatch ephemeral WebRTC call signaling events immediately (never stored in chat thread)
+      const chatEvents: RelayEvent[] = [];
+      for (const ev of events) {
+        if (ev.p2pType === 'call_signal' && ev.callSignal) {
+          const sig = ev.callSignal;
+          if (sig.signalType === 'offer' && sig.sdp) {
+            const incomingGroupId = sig.groupId || (ev.isGroup ? ev.groupId : undefined);
+            if (incomingGroupId) {
+              const grp = groupsRef.current.find((g) => g.groupId === incomingGroupId);
+              const memberNames: Record<string, string> = {};
+              if (grp) {
+                for (const mid of grp.members) {
+                  if (mid === user.id) memberNames[mid] = user.name;
+                  else if (TEAM_META[mid]) memberNames[mid] = TEAM_META[mid].name;
+                  else {
+                    const saved = contactsRef.current.find((c) => c.contactId === mid);
+                    memberNames[mid] = saved?.alias || `ID ${mid}`;
+                  }
+                }
+              }
+              setActiveCall((curr) => {
+                if (curr && curr.callId === sig.callId && curr.isGroup) {
+                  setIncomingCallSignal({ fromId: ev.fromId, signal: sig });
+                  return curr;
+                }
+                if (curr && curr.callId !== sig.callId) return curr;
+                return {
+                  callId: sig.callId,
+                  peerId: incomingGroupId,
+                  peerName: grp?.name || ev.groupName || 'Grup',
+                  kind: sig.kind,
+                  direction: 'incoming',
+                  remoteOfferSdp: sig.sdp,
+                  isGroup: true,
+                  groupId: incomingGroupId,
+                  fromId: ev.fromId,
+                  memberIds: grp ? grp.members.filter((m) => m !== SYSTEM_BOT_ID && m !== user.id) : [ev.fromId],
+                  memberNames,
+                };
+              });
+            } else {
+              setActiveCall((curr) => {
+                if (curr && curr.callId !== sig.callId) return curr;
+                return {
+                  callId: sig.callId,
+                  peerId: ev.fromId,
+                  peerName: TEAM_META[ev.fromId]?.name || `ID ${ev.fromId}`,
+                  peerAvatarFrame: TEAM_META[ev.fromId]
+                    ? resolveEffectiveAvatarFrame(TEAM_META[ev.fromId].role)
+                    : undefined,
+                  kind: sig.kind,
+                  direction: 'incoming',
+                  remoteOfferSdp: sig.sdp,
+                };
+              });
+            }
+          } else {
+            setIncomingCallSignal({ fromId: ev.fromId, signal: sig });
+          }
+          continue;
+        }
+        chatEvents.push(ev);
+      }
+      if (chatEvents.length === 0) return;
+
       // Decrypt any E2EE relay envelopes & materialize incoming .BRAT sticker PNGs before mutating state
       const resolved = await Promise.all(
-        events.map(async (ev) => {
+        chatEvents.map(async (ev) => {
           const threadKey = ev.isGroup && ev.groupId ? ev.groupId : ev.fromId;
           if (ev.kind === 'sticker' && ev.bratText) {
             const mediaKey = `msg:${threadKey}:${ev.msgId}`;
@@ -369,6 +570,29 @@ export function ChatWorkspace({
           if (ev.p2pType === 'group_deleted' || deletedGroupIds.has(threadKey)) continue;
           const isBotSystem = ev.fromId === SYSTEM_BOT_ID;
           const isFromMe = ev.fromId === user.id;
+
+          if (ev.p2pType === 'group_cleared' && ev.groupId) {
+            const notice: ChatMessage = {
+              id: ev.msgId || generateUid('rac'),
+              kind: 'text',
+              text:
+                ev.text ||
+                (lang === 'en'
+                  ? '🧹 All messages in this group have been permanently cleared.'
+                  : '🧹 Seluruh pesan di grup ini telah dihapus permanen.'),
+              at: ev.at || Date.now(),
+              mine: false,
+              ok: true,
+              fromId: SYSTEM_BOT_ID,
+              isSystemBot: true,
+            };
+            next[ev.groupId] = [notice];
+            void deleteThreadMessages(user.id, ev.groupId).then(() => {
+              void saveThreadMessages(user.id, ev.groupId!, [notice]);
+            });
+            continue;
+          }
+
           const existing = [...(next[threadKey] || [])];
 
           if (ev.p2pType === 'delete') {
@@ -402,6 +626,8 @@ export function ChatWorkspace({
           if (!isFromMe) hasNonSelfMsg = true;
 
           const evWithMedia = ev as RelayEvent & { mediaKey?: string };
+          const resolvedMediaKey =
+            evWithMedia.mediaKey || (ev.mediaId ? `msg:dl:${ev.mediaId}` : undefined);
           const newMsg: ChatMessage = {
             id: ev.msgId,
             kind: ev.kind || 'text',
@@ -412,11 +638,18 @@ export function ChatWorkspace({
             isSystemBot: isBotSystem,
             text: ev.kind === 'sticker' && ev.bratText ? undefined : ev.text,
             bratText: ev.bratText,
-            mediaKey: evWithMedia.mediaKey,
-            sticker:
-              ev.kind === 'sticker' && ev.bratText
+            mediaKey: resolvedMediaKey,
+            mediaId: ev.mediaId,
+            name: ev.mediaName,
+            mime: ev.mediaMime,
+            size: ev.mediaSize,
+            sticker: ev.stickerMeta
+              ? { ...ev.stickerMeta, loop: false }
+              : ev.kind === 'sticker' && ev.bratText
                 ? { vid: false, snd: false, mime: 'image/png', loop: false }
-                : undefined,
+                : ev.kind === 'sticker' && ev.mediaId
+                  ? { vid: Boolean(ev.mediaMime?.startsWith('video/')), snd: false, mime: ev.mediaMime || 'image/png', loop: false }
+                  : undefined,
             lat: ev.lat,
             lon: ev.lon,
             cid: ev.cid,
@@ -526,6 +759,8 @@ export function ChatWorkspace({
         setFloatingMenu(null);
         setFocusedAnchor(null);
         setSecurityDialogOpen(false);
+        setPinnedModalOpen(false);
+        setXPanelOpen(false);
         setMediaViewer(null);
         setCameraOpen(false);
       }
@@ -548,6 +783,9 @@ export function ChatWorkspace({
     (id: string) => {
       if (id === BOT_ID) return DEFAULT_BOT_NAME;
       if (id === SYSTEM_BOT_ID) return 'Bot Penjaga Grup · ID 0';
+      if (id === user.id) {
+        return lang === 'en' ? `${user.name} (You)` : `${user.name} (Anda)`;
+      }
       if (isGroupId(id)) {
         return groups.find((g) => g.groupId === id)?.name || 'Group';
       }
@@ -556,7 +794,179 @@ export function ChatWorkspace({
       if (TEAM_META[id]) return TEAM_META[id].name;
       return `ID ${id}`;
     },
-    [contacts, groups]
+    [contacts, groups, lang, user.id, user.name]
+  );
+
+  const handleChangeChatColorTheme = useCallback(
+    (next: ChatColorThemeId) => {
+      setChatColorTheme(next);
+      try {
+        window.localStorage.setItem(`xz_chat_color_${user.id}`, next);
+      } catch {
+        // ignore storage errors
+      }
+      showToast(lang === 'en' ? 'Chat bubble color updated.' : 'Warna gelembung chat diperbarui.');
+    },
+    [lang, showToast, user.id]
+  );
+
+  const handleToggleBlock = useCallback(
+    async (targetId: string) => {
+      if (!targetId || targetId === user.id || targetId === BOT_ID || isGroupId(targetId)) return;
+      const isBlocked = blockedIds.includes(targetId);
+      try {
+        const res = await apiFetch<{ ok: boolean; blockedIds: string[] }>(
+          isBlocked ? '/api/contacts/unblock' : '/api/contacts/block',
+          {
+            method: 'POST',
+            body: JSON.stringify({ targetId }),
+          }
+        );
+        const nextBlocked = Array.isArray(res.blockedIds) ? res.blockedIds : [];
+        setBlockedIds(nextBlocked);
+        onUserUpdate({ ...user, blockedIds: nextBlocked });
+        showToast(
+          isBlocked
+            ? lang === 'en'
+              ? `ID ${targetId} unblocked.`
+              : `Blokir ID ${targetId} dibuka.`
+            : lang === 'en'
+              ? `ID ${targetId} blocked.`
+              : `ID ${targetId} berhasil diblokir.`
+        );
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Gagal memperbarui status blokir.');
+      }
+    },
+    [blockedIds, lang, onUserUpdate, showToast, user]
+  );
+
+  const handlePublishStory = useCallback(
+    async (payload: {
+      file: File;
+      mediaType: 'image' | 'video';
+      caption: string;
+      filterId: StoryItem['filterId'];
+      musicId: StoryItem['musicId'];
+      musicTitle?: string;
+      customAudioFile?: File | null;
+      replaceVideoAudio: boolean;
+    }): Promise<StoryPublishResult> => {
+      try {
+        let mediaBlob: Blob;
+        if (payload.mediaType === 'image') {
+          try {
+            mediaBlob = await compressImageBlob(payload.file);
+          } catch {
+            mediaBlob = new Blob([payload.file], {
+              type: inferMime(payload.file.type, payload.file.name, 'image'),
+            });
+          }
+        } else {
+          mediaBlob = new Blob([payload.file], {
+            type: inferMime(payload.file.type, payload.file.name, 'video'),
+          });
+        }
+        if (mediaBlob.size > MAX_SERVER_MEDIA_RELAY_BYTES) {
+          const errMsg =
+            lang === 'en'
+              ? 'Story media max 25 MB (server) / 10 MB (Worker). Local chat supports up to 300 MB.'
+              : 'Media story maks. 25 MB (server) / 10 MB (Worker). Chat lokal mendukung hingga 300 MB.';
+          showToast(errMsg);
+          return { ok: false, error: errMsg };
+        }
+        showToast(lang === 'en' ? 'Uploading story…' : 'Mengunggah story…');
+        const uploadedMedia = await uploadMediaBlob({
+          blob: mediaBlob,
+          name: payload.file.name,
+          mime: mediaBlob.type || (payload.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
+        });
+        let musicMediaId: string | undefined;
+        if (payload.customAudioFile && payload.musicId === 'custom') {
+          if (payload.customAudioFile.size > 10 * 1024 * 1024) {
+            const errMsg = lang === 'en' ? 'Story audio max 10 MB.' : 'Audio story maksimal 10 MB.';
+            showToast(errMsg);
+            return { ok: false, error: errMsg };
+          }
+          const audioMime = inferMime(payload.customAudioFile.type, payload.customAudioFile.name, 'audio');
+          const uploadedAudio = await uploadMediaBlob({
+            blob: payload.customAudioFile,
+            name: payload.customAudioFile.name,
+            mime: audioMime,
+          });
+          musicMediaId = uploadedAudio.mediaId;
+        }
+        const res = await apiFetch<{ ok: boolean; story: StoryItem }>('/api/stories', {
+          method: 'POST',
+          body: JSON.stringify({
+            mediaId: uploadedMedia.mediaId,
+            mediaType: payload.mediaType,
+            mime: uploadedMedia.mime,
+            caption: payload.caption,
+            filterId: payload.filterId,
+            musicId: payload.musicId,
+            musicTitle: payload.musicTitle,
+            musicMediaId,
+            replaceVideoAudio: payload.replaceVideoAudio,
+          }),
+        });
+        if (res.story) {
+          const previewObjUrl = URL.createObjectURL(mediaBlob);
+          setStoryMediaUrls((prev) => ({ ...prev, [res.story.mediaId]: previewObjUrl }));
+          setStories((prev) => [res.story, ...prev.filter((s) => s.id !== res.story.id)]);
+          setSidebarTab('story');
+          showToast(lang === 'en' ? 'Story published!' : 'Story berhasil dibagikan!');
+          return { ok: true };
+        }
+        const fallbackErr = lang === 'en' ? 'Server did not return the published story.' : 'Server tidak mengembalikan data story.';
+        showToast(fallbackErr);
+        return { ok: false, error: fallbackErr };
+      } catch (err) {
+        const errMsg =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : lang === 'en'
+                ? 'Failed to publish story.'
+                : 'Gagal mempublikasikan story.';
+        showToast(errMsg);
+        return { ok: false, error: errMsg };
+      }
+    },
+    [lang, showToast]
+  );
+
+  const handleDeleteStory = useCallback(
+    async (storyId: string) => {
+      try {
+        await apiFetch(`/api/stories/${encodeURIComponent(storyId)}`, { method: 'DELETE' });
+        setStories((prev) => {
+          const next = prev.filter((s) => s.id !== storyId);
+          if (next.length === 0) setStoryViewerAuthorId(null);
+          return next;
+        });
+        showToast(lang === 'en' ? 'Story deleted.' : 'Story dihapus.');
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Gagal menghapus story.');
+      }
+    },
+    [lang, showToast]
+  );
+
+  const handleMarkStoryViewed = useCallback(
+    (storyId: string) => {
+      setStories((prev) =>
+        prev.map((s) => {
+          if (s.id !== storyId) return s;
+          const viewed = Array.isArray(s.viewedBy) ? s.viewedBy : [];
+          if (viewed.includes(user.id)) return s;
+          void apiFetch(`/api/stories/${encodeURIComponent(storyId)}/view`, { method: 'POST' }).catch(() => {});
+          return { ...s, viewedBy: [...viewed, user.id] };
+        })
+      );
+    },
+    [user.id]
   );
 
   const openMenuAt = (anchor: HTMLElement, items: FloatingMenuState['items']) => {
@@ -636,8 +1046,9 @@ export function ChatWorkspace({
   };
 
   const openContactMenu = (contactId: string, anchor: HTMLElement) => {
-    if (contactId === BOT_ID) return;
+    if (contactId === BOT_ID || contactId === user.id) return;
     const saved = getContactRecord(contactId);
+    const isBlocked = blockedIds.includes(contactId);
     openMenuAt(anchor, [
       {
         label: 'Buka Chat',
@@ -659,6 +1070,18 @@ export function ChatWorkspace({
             },
           ]
         : []),
+      {
+        label: isBlocked
+          ? lang === 'en'
+            ? 'Unblock Contact'
+            : 'Buka Blokir Kontak'
+          : lang === 'en'
+            ? 'Block Contact'
+            : 'Blokir Kontak',
+        icon: <Ban className="w-4 h-4" />,
+        danger: !isBlocked,
+        onClick: () => void handleToggleBlock(contactId),
+      },
       {
         label: 'Hapus Kontak',
         sub: 'Hapus dari daftar chat',
@@ -744,15 +1167,20 @@ export function ChatWorkspace({
   const sendMessage = async (payload: Omit<ChatMessage, 'id' | 'at' | 'mine' | 'ok'> & { id?: string }) => {
     if (!currentPeerId) return;
     const peerId = currentPeerId;
+    const isSelfChat = peerId === user.id;
     const msg: ChatMessage = {
       ...payload,
       id: payload.id || generateUid('m'),
       at: Date.now(),
       mine: true,
-      ok: peerId === BOT_ID,
+      ok: peerId === BOT_ID || isSelfChat,
     };
 
     appendMessage(peerId, msg);
+
+    if (isSelfChat) {
+      return;
+    }
 
     if (peerId === BOT_ID) {
       if (msg.kind === 'text' || msg.kind === 'image') {
@@ -803,12 +1231,22 @@ export function ChatWorkspace({
         : '/api/messages/send';
       const plainText = msg.text || (msg.kind === 'sticker' ? 'Stiker' : undefined);
       const encEnvelope = plainText ? await encryptRelayEnvelope(plainText, user.id, peerId, isGrp) : null;
+      const mediaFields = msg.mediaId
+        ? {
+            mediaId: msg.mediaId,
+            mediaName: msg.name,
+            mediaMime: msg.mime,
+            mediaSize: msg.size,
+            stickerMeta: msg.sticker,
+          }
+        : {};
       const bodyPayload = isGrp
         ? {
             msgId: msg.id,
             p2pType: 'new',
             kind: msg.kind,
             ...(encEnvelope ? { enc: encEnvelope } : { text: plainText }),
+            ...mediaFields,
             lat: msg.lat,
             lon: msg.lon,
             cid: msg.cid,
@@ -820,33 +1258,43 @@ export function ChatWorkspace({
             p2pType: 'new',
             kind: msg.kind,
             ...(encEnvelope ? { enc: encEnvelope } : { text: plainText }),
+            ...mediaFields,
             lat: msg.lat,
             lon: msg.lon,
             cid: msg.cid,
             poll: msg.poll ? { opts: msg.poll.opts, multi: msg.poll.multi } : undefined,
           };
 
-      await apiFetch(endpoint, {
+      const sendRes = await apiFetch<{
+        ok?: boolean;
+        recipientBanned?: boolean;
+        deliveryStatus?: string;
+      }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(bodyPayload),
       });
+      const isSingleTick = Boolean(sendRes?.recipientBanned || sendRes?.deliveryStatus === 'single');
       setThreads((prev) => {
-        const updated = (prev[peerId] || []).map((m) => (m.id === msg.id ? { ...m, ok: true } : m));
+        const updated = (prev[peerId] || []).map((m) =>
+          m.id === msg.id ? { ...m, ok: !isSingleTick, singleTick: isSingleTick || undefined } : m
+        );
         void saveThreadMessages(user.id, peerId, updated);
         return { ...prev, [peerId]: updated };
       });
 
-      // Intercept in-chat Group Bot Commands (.MENU, .BRAT, .DARKTP, .HO, .AD, .ADM, .RADM, .RGB, .OOA, .UOOA)
+      // Intercept in-chat Group Bot Commands (.MENU, .BRAT, .DARKTP, .HO, .AD, .ADM, .RADM, .RGB, .RAC, .OOA, .UOOA)
       if (isGrp && msg.kind === 'text' && msg.text && parseGroupBotCommand(msg.text)) {
+        setBotThinkingGroupId(peerId);
         try {
           const botRes = await apiFetch<{
             ok: boolean;
-            cmd: 'menu' | 'brat' | 'darktp' | 'ho' | 'ad' | 'adm' | 'radm' | 'rgb' | 'ooa' | 'uooa';
+            cmd: 'menu' | 'brat' | 'darktp' | 'ho' | 'ad' | 'adm' | 'radm' | 'rgb' | 'rac' | 'ooa' | 'uooa';
             botMsgId?: string;
             stkMsgId?: string;
             bratText?: string;
             replyText?: string;
             deletedGroupId?: string;
+            clearedGroupId?: string;
             coupTriggered?: boolean;
             group?: GroupInfo;
           }>(`/api/groups/${encodeURIComponent(peerId)}/bot-command`, {
@@ -865,6 +1313,33 @@ export function ChatWorkspace({
             await deleteThreadMessages(user.id, gid);
             if (currentPeerRef.current === gid) setCurrentPeerId(null);
             showToast(lang === 'en' ? 'Group permanently deleted.' : 'Grup berhasil dihapus permanen.');
+            return;
+          }
+
+          if (botRes.cmd === 'rac' && botRes.clearedGroupId) {
+            const gid = botRes.clearedGroupId;
+            const notice: ChatMessage = {
+              id: botRes.botMsgId || generateUid('rac'),
+              kind: 'text',
+              text:
+                botRes.replyText ||
+                (lang === 'en'
+                  ? '🧹 All messages in this group have been permanently cleared for everyone.'
+                  : '🧹 Seluruh pesan di grup ini telah dihapus permanen untuk semua anggota.'),
+              at: Date.now(),
+              mine: false,
+              ok: true,
+              fromId: SYSTEM_BOT_ID,
+              isSystemBot: true,
+            };
+            await deleteThreadMessages(user.id, gid);
+            await saveThreadMessages(user.id, gid, [notice]);
+            setThreads((prev) => ({ ...prev, [gid]: [notice] }));
+            showToast(
+              lang === 'en'
+                ? 'All group messages cleared for everyone.'
+                : 'Semua pesan grup berhasil dihapus permanen.'
+            );
             return;
           }
 
@@ -913,6 +1388,8 @@ export function ChatWorkspace({
         } catch (botErr) {
           if (botErr instanceof ApiError && botErr.status === 401) return;
           showToast(botErr instanceof ApiError ? botErr.message : 'Perintah bot gagal dijalankan.');
+        } finally {
+          setBotThinkingGroupId((curr) => (curr === peerId ? null : curr));
         }
       }
     } catch (err) {
@@ -930,16 +1407,66 @@ export function ChatWorkspace({
     void sendMessage({ kind: 'text', text: trimmed });
   };
 
+  const uploadRelayMediaIfNeeded = async (
+    peerId: string,
+    blob: Blob,
+    name: string,
+    mime: string
+  ): Promise<string | undefined> => {
+    if (peerId === BOT_ID || peerId === user.id) return undefined;
+    if (blob.size > MAX_SERVER_MEDIA_RELAY_BYTES) {
+      showToast(
+        lang === 'en'
+          ? 'Saved locally (max 25 MB server / 10 MB Worker relay, up to 300 MB local).'
+          : 'Disimpan lokal (relay maks. 25 MB server / 10 MB Worker, lokal hingga 300 MB).'
+      );
+      return undefined;
+    }
+    try {
+      showToast(lang === 'en' ? 'Uploading media…' : 'Mengunggah media…');
+      const uploaded = await uploadMediaBlob({
+        blob,
+        name,
+        mime,
+        ...(isGroupId(peerId) ? { groupId: peerId } : { recipientId: peerId }),
+      });
+      return uploaded.mediaId;
+    } catch (err) {
+      showToast(
+        err instanceof ApiError
+          ? err.message
+          : lang === 'en'
+            ? 'Failed to upload media to server.'
+            : 'Gagal mengunggah media ke server.'
+      );
+      return undefined;
+    }
+  };
+
   const handleSendSticker = async (item: StickerLibraryItem) => {
     if (!currentPeerId) return;
     const msgId = generateUid('m');
     const mediaKey = `stk:${item.id}`;
     const audioKey = item.snd ? `stk:${item.id}:a` : undefined;
+    let mediaId: string | undefined;
+    if (currentPeerId !== BOT_ID && currentPeerId !== user.id) {
+      const stkBlob = await loadMediaBlob(user.id, mediaKey);
+      if (stkBlob) {
+        mediaId = await uploadRelayMediaIfNeeded(
+          currentPeerId,
+          stkBlob,
+          item.name || 'stiker.png',
+          item.mime || stkBlob.type || 'image/png'
+        );
+      }
+    }
     await sendMessage({
       id: msgId,
       kind: 'sticker',
       name: item.name,
+      mime: item.mime,
       mediaKey,
+      mediaId,
       audioKey,
       sticker: {
         vid: item.vid,
@@ -971,13 +1498,16 @@ export function ChatWorkspace({
       const msgId = generateUid('m');
       const mediaKey = `msg:${currentPeerId}:${msgId}`;
       await saveMediaBlob(user.id, mediaKey, blob);
+      const finalMime = blob.type || mime;
+      const mediaId = await uploadRelayMediaIfNeeded(currentPeerId, blob, file.name, finalMime);
       await sendMessage({
         id: msgId,
         kind: finalKind,
         name: file.name,
         size: blob.size,
-        mime: blob.type || mime,
+        mime: finalMime,
         mediaKey,
+        mediaId,
       });
     } catch {
       showToast('Berkas tidak dapat dibaca.');
@@ -989,6 +1519,7 @@ export function ChatWorkspace({
     const msgId = generateUid('m');
     const mediaKey = `msg:${currentPeerId}:${msgId}`;
     await saveMediaBlob(user.id, mediaKey, blob);
+    const mediaId = await uploadRelayMediaIfNeeded(currentPeerId, blob, 'kamera.jpg', 'image/jpeg');
     await sendMessage({
       id: msgId,
       kind: 'image',
@@ -996,6 +1527,7 @@ export function ChatWorkspace({
       size: blob.size,
       mime: 'image/jpeg',
       mediaKey,
+      mediaId,
     });
   };
 
@@ -1040,7 +1572,7 @@ export function ChatWorkspace({
       return { ...prev, [currentPeerId]: updated };
     });
 
-    if (currentPeerId !== BOT_ID) {
+    if (currentPeerId !== BOT_ID && currentPeerId !== user.id) {
       const endpoint = isGroupId(currentPeerId)
         ? `/api/groups/${encodeURIComponent(currentPeerId)}/send`
         : '/api/messages/send';
@@ -1071,7 +1603,7 @@ export function ChatWorkspace({
           method: 'POST',
           body: JSON.stringify(
             subAction === 'pin' && msg
-              ? { subAction: 'pin', msgId: msg.id, text: (msg.text || previewMessage(msg)).slice(0, 240) }
+              ? { subAction: 'pin', msgId: msg.id, text: (msg.text || previewMessage(msg)).slice(0, 1500) }
               : { subAction: 'unpin' }
           ),
         }
@@ -1162,7 +1694,7 @@ export function ChatWorkspace({
                 void saveThreadMessages(user.id, peerId, updated);
                 return { ...prev, [peerId]: updated };
               });
-              if (peerId !== BOT_ID) {
+              if (peerId !== BOT_ID && peerId !== user.id) {
                 const endpoint = isGroupId(peerId)
                   ? `/api/groups/${encodeURIComponent(peerId)}/send`
                   : '/api/messages/send';
@@ -1230,11 +1762,11 @@ export function ChatWorkspace({
     }
   };
 
-  // Combine saved contacts + draft peer IDs + groups + pinned XZURE AI
+  // Combine saved contacts + draft peer IDs + groups + Self-Chat + pinned XZURE AI
   const sidebarItems = useMemo(() => {
     const savedIds = contacts.map((c) => c.contactId);
     const groupIds = groups.map((g) => g.groupId);
-    const mergedIds = Array.from(new Set([BOT_ID, ...groupIds, ...savedIds, ...draftIds]));
+    const mergedIds = Array.from(new Set([BOT_ID, user.id, ...groupIds, ...savedIds, ...draftIds]));
     const q = searchQuery.trim().toLowerCase();
 
     return mergedIds
@@ -1244,30 +1776,44 @@ export function ChatWorkspace({
         const label = getDisplayName(id);
         if (q && !(label + ' ' + id).toLowerCase().includes(q)) return false;
         if (filter === 'groups' && !isGrp) return false;
-        if (filter === 'fav' && id !== BOT_ID && !saved?.fav) return false;
+        if (filter === 'fav' && id !== BOT_ID && id !== user.id && !saved?.fav) return false;
         if (filter === 'unread' && !(unreadMap[id] > 0)) return false;
         return true;
       })
       .sort((a, b) => {
         if (a === BOT_ID) return -1;
         if (b === BOT_ID) return 1;
+        if (a === OFFICIAL_GROUP_ID) return -1;
+        if (b === OFFICIAL_GROUP_ID) return 1;
+        if (a === user.id) return -1;
+        if (b === user.id) return 1;
         const lastA = (threads[a] || []).filter((m) => !m.gone).at(-1)?.at || 0;
         const lastB = (threads[b] || []).filter((m) => !m.gone).at(-1)?.at || 0;
         return lastB - lastA;
       });
-  }, [contacts, draftIds, filter, getDisplayName, groups, searchQuery, threads, unreadMap]);
+  }, [contacts, draftIds, filter, getDisplayName, groups, searchQuery, threads, unreadMap, user.id]);
 
+  const isTeamMember =
+    user.role === 'OWNER' || user.role === 'TANGAN_KANAN' || user.role === 'TANGAN_KIRI';
   const unreadCountTotal = Object.values(unreadMap).filter((n) => n > 0).length;
   const searchLooksLikeValidOtherId = validateContactSearchId(searchQuery, user.id);
   const activeGroup = currentPeerId && isGroupId(currentPeerId) ? getGroupRecord(currentPeerId) : undefined;
   const activeIsGroup = Boolean(activeGroup);
-  const activeSaved = currentPeerId && !activeIsGroup ? getContactRecord(currentPeerId) : undefined;
+  const activeIsSelf = Boolean(currentPeerId && currentPeerId === user.id);
+  const activeIsBlocked = Boolean(
+    currentPeerId && !activeIsGroup && !activeIsSelf && currentPeerId !== BOT_ID && blockedIds.includes(currentPeerId)
+  );
+  const activeIsOfficial = Boolean(
+    activeGroup && (activeGroup.isOfficial || isOfficialGroupId(activeGroup.groupId))
+  );
+  const activeSaved = currentPeerId && !activeIsGroup && !activeIsSelf ? getContactRecord(currentPeerId) : undefined;
   const activeIsDraft = Boolean(
-    currentPeerId && currentPeerId !== BOT_ID && !activeIsGroup && !activeSaved
+    currentPeerId && currentPeerId !== BOT_ID && !activeIsSelf && !activeIsGroup && !activeSaved
   );
   const activeIsTyping = Boolean(
     currentPeerId &&
       currentPeerId !== BOT_ID &&
+      !activeIsSelf &&
       (activeIsGroup
         ? (groupTyping[currentPeerId] || []).length > 0
         : typingPeers.includes(currentPeerId))
@@ -1279,6 +1825,8 @@ export function ChatWorkspace({
   const activeGroupSendCheck = activeGroup
     ? canSendInGroup({ userId: user.id, userRole: user.role, group: activeGroup })
     : { allowed: true as const };
+
+  const activeColorTheme = getChatColorTheme(chatColorTheme);
 
   // Build message list with date dividers
   const messagesWithDividers = useMemo(() => {
@@ -1296,7 +1844,17 @@ export function ChatWorkspace({
   }, [activeMessages]);
 
   return (
-    <main className="relative z-10 h-dvh w-full max-w-[1680px] mx-auto p-2 sm:p-4 grid grid-cols-1 md:grid-cols-[minmax(320px,31%)_1fr] gap-3 sm:gap-4">
+    <main
+      className="relative z-10 h-dvh w-full max-w-[1680px] mx-auto p-2 sm:p-4 grid grid-cols-1 md:grid-cols-[minmax(320px,31%)_1fr] gap-3 sm:gap-4"
+      style={
+        {
+          '--xz-out-bg': activeColorTheme.bg,
+          '--xz-out-border': activeColorTheme.border,
+          '--xz-out-shadow': activeColorTheme.shadow,
+          '--xz-out-ink': activeColorTheme.ink,
+        } as React.CSSProperties
+      }
+    >
       {/* Sidebar */}
       <aside
         className={`xz-glass-sidebar rounded-[26px] sm:rounded-[32px] min-h-0 flex flex-col relative overflow-hidden ${
@@ -1310,6 +1868,18 @@ export function ChatWorkspace({
               XZChat
             </h1>
           </div>
+          {isTeamMember && (
+            <button
+              type="button"
+              onClick={() => setXPanelOpen(true)}
+              aria-label="X Panel"
+              title="X Panel"
+              className="h-9 px-2.5 rounded-full bg-gradient-to-br from-[#0284c7] to-[#00543c] hover:brightness-110 text-white text-[11.5px] font-extrabold inline-flex items-center gap-1 shadow-sm cursor-pointer shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">X Panel</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setCreateGroupOpen(true)}
@@ -1332,6 +1902,16 @@ export function ChatWorkspace({
             type="button"
             onClick={(e) => {
               openMenuAt(e.currentTarget, [
+                ...(isTeamMember
+                  ? [
+                      {
+                        label: 'X Panel',
+                        sub: lang === 'en' ? 'Create member accounts' : 'Buat akun user/member',
+                        icon: <KeyRound className="w-4 h-4" />,
+                        onClick: () => setXPanelOpen(true),
+                      },
+                    ]
+                  : []),
                 {
                   label: t.findIdBtn,
                   sub: lang === 'en' ? 'Connect another user ID' : 'Hubungi ID pengguna lain',
@@ -1377,14 +1957,16 @@ export function ChatWorkspace({
           className="mx-3 mb-2.5 px-3 py-2.5 rounded-2xl bg-white/65 hover:bg-white/85 border border-white/90 shadow-[inset_0_1px_0_#fff] flex items-center gap-3 text-left transition cursor-pointer"
           title="Ketuk untuk menyalin ID Anda"
         >
-          <div
-            className="w-10 h-10 rounded-full flex items-center justify-center font-extrabold text-white text-[15px] border-2 border-white/90 shadow shrink-0"
-            style={{
-              background: `linear-gradient(145deg, hsl(${getAvatarHue(user.id)} 65% 52%), hsl(${getAvatarHue(user.id)} 70% 34%))`,
-            }}
-          >
-            {getAvatarInitial(user.name, user.id)}
-          </div>
+          <AvatarFrame frameId={resolveEffectiveAvatarFrame(user.role, user.avatarFrame)} size={40}>
+            <div
+              className="w-10 h-10 rounded-full flex items-center justify-center font-extrabold text-white text-[15px] border-2 border-white/90 shadow shrink-0"
+              style={{
+                background: `linear-gradient(145deg, hsl(${getAvatarHue(user.id)} 65% 52%), hsl(${getAvatarHue(user.id)} 70% 34%))`,
+              }}
+            >
+              {getAvatarInitial(user.name, user.id)}
+            </div>
+          </AvatarFrame>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="font-extrabold text-[14px] text-[var(--ink)] truncate">{user.name}</span>
@@ -1396,74 +1978,77 @@ export function ChatWorkspace({
           </div>
         </button>
 
-        {/* Search Bar + Filter Tabs */}
-        <div className="px-3 pb-2.5 grid gap-2">
-          <div className="relative">
-            <Search className="w-4 h-4 text-[var(--mute)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t.searchPlaceholder}
-              aria-label={t.searchPlaceholder}
-              className="xz-field w-full min-h-[44px] rounded-2xl pl-10 pr-3 text-[13.5px] font-semibold"
-            />
-          </div>
+        {sidebarTab === 'chat' ? (
+          <>
+            {/* Search Bar + Filter Tabs */}
+            <div className="px-3 pb-2.5 grid gap-2">
+              <div className="relative">
+                <Search className="w-4 h-4 text-[var(--mute)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t.searchPlaceholder}
+                  aria-label={t.searchPlaceholder}
+                  className="xz-field w-full min-h-[44px] rounded-2xl pl-10 pr-3 text-[13.5px] font-semibold"
+                />
+              </div>
 
-          {/* Direct ID Search Action when typing a valid numeric ID */}
-          {searchQuery.trim() && searchLooksLikeValidOtherId.ok && (
-            <button
-              type="button"
-              onClick={() => void handleQuickSearchId(searchQuery)}
-              className="xz-btn-primary w-full min-h-[40px] rounded-xl text-[12.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Search className="w-3.5 h-3.5" />
-              {t.searchAndConnect(searchLooksLikeValidOtherId.targetId)}
-            </button>
-          )}
-          {searchQuery.trim() && !searchLooksLikeValidOtherId.ok && /^\d+$/.test(searchQuery.trim()) && (
-            <div className="text-[11.5px] font-bold text-[#96102b] px-1">
-              {searchLooksLikeValidOtherId.error}
+              {/* Direct ID Search Action when typing a valid numeric ID */}
+              {searchQuery.trim() && searchLooksLikeValidOtherId.ok && (
+                <button
+                  type="button"
+                  onClick={() => void handleQuickSearchId(searchQuery)}
+                  className="xz-btn-primary w-full min-h-[40px] rounded-xl text-[12.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  {t.searchAndConnect(searchLooksLikeValidOtherId.targetId)}
+                </button>
+              )}
+              {searchQuery.trim() && !searchLooksLikeValidOtherId.ok && /^\d+$/.test(searchQuery.trim()) && (
+                <div className="text-[11.5px] font-bold text-[#96102b] px-1">
+                  {searchLooksLikeValidOtherId.error}
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    ['all', t.filterAll],
+                    ['unread', `${t.filterUnread}${unreadCountTotal ? ` ${unreadCountTotal}` : ''}`],
+                    ['fav', t.filterFav],
+                    ['groups', t.filterGroups],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setFilter(k)}
+                    className={`min-h-[34px] px-3 rounded-full text-[12px] font-bold transition cursor-pointer whitespace-nowrap ${
+                      filter === k
+                        ? 'xz-btn-primary'
+                        : 'bg-white/60 text-[var(--ink-soft)] border border-white/80 hover:bg-white/85'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
-          )}
 
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {(
-              [
-                ['all', t.filterAll],
-                ['unread', `${t.filterUnread}${unreadCountTotal ? ` ${unreadCountTotal}` : ''}`],
-                ['fav', t.filterFav],
-                ['groups', t.filterGroups],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setFilter(k)}
-                className={`min-h-[34px] px-3 rounded-full text-[12px] font-bold transition cursor-pointer whitespace-nowrap ${
-                  filter === k
-                    ? 'xz-btn-primary'
-                    : 'bg-white/60 text-[var(--ink-soft)] border border-white/80 hover:bg-white/85'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+            {/* Official WhatsApp Channel Card in Home Chat List */}
+            <WhatsAppChannelCard
+              variant="sidebar"
+              href={config.whatsappChannelUrl}
+              title={t.waSideTitle}
+              subtitle={t.waSideSub}
+              actionLabel={t.waSideBtn}
+            />
 
-        {/* Official WhatsApp Channel Card in Home Chat List */}
-        <WhatsAppChannelCard
-          variant="sidebar"
-          href={config.whatsappChannelUrl}
-          title={t.waSideTitle}
-          subtitle={t.waSideSub}
-          actionLabel={t.waSideBtn}
-        />
-
-        {/* Contact / Group / Chat List */}
-        <div className="flex-1 overflow-y-auto xz-scroll px-2.5 pb-28 md:pb-20 flex flex-col gap-1.5">
+            {/* Contact / Group / Chat List */}
+            <div className="flex-1 overflow-y-auto xz-scroll px-2.5 pb-32 md:pb-24 flex flex-col gap-1.5">
           {sidebarItems.map((id) => {
             const isBot = id === BOT_ID;
+            const isSelf = id === user.id;
             const isGrp = isGroupId(id);
             const grp = isGrp ? getGroupRecord(id) : undefined;
             const saved = isGrp ? undefined : getContactRecord(id);
@@ -1480,12 +2065,12 @@ export function ChatWorkspace({
               <div
                 key={id}
                 onContextMenu={(e) => {
-                  if (isBot || isGrp) return;
+                  if (isBot || isGrp || isSelf) return;
                   e.preventDefault();
                   openContactMenu(id, e.currentTarget);
                 }}
                 onTouchStart={(e) => {
-                  if (isBot || isGrp) return;
+                  if (isBot || isGrp || isSelf) return;
                   const target = e.currentTarget;
                   if (contactLongPressRef.current) window.clearTimeout(contactLongPressRef.current);
                   contactLongPressRef.current = window.setTimeout(() => {
@@ -1515,35 +2100,63 @@ export function ChatWorkspace({
                   onClick={() => openChat(id)}
                   className="flex-1 min-w-0 flex items-center gap-3 p-3 text-left cursor-pointer"
                 >
-                  <div
-                    className={`w-12 h-12 rounded-full flex items-center justify-center font-extrabold text-white text-[17px] shrink-0 ${
-                      isBot
-                        ? 'xz-ai-av'
-                        : isGrp
-                          ? 'bg-gradient-to-br from-[#059669] to-[#00543c] border-2 border-white/90 shadow'
-                          : 'border-2 border-white/90 shadow'
-                    }`}
-                    style={
+                  <AvatarFrame
+                    frameId={
                       isBot || isGrp
-                        ? undefined
-                        : {
-                            background: `linear-gradient(145deg, hsl(${getAvatarHue(id)} 65% 52%), hsl(${getAvatarHue(id)} 70% 34%))`,
-                          }
+                        ? 'none'
+                        : isSelf
+                          ? resolveEffectiveAvatarFrame(user.role, user.avatarFrame)
+                          : saved?.avatarFrame ||
+                            (TEAM_META[id] ? resolveEffectiveAvatarFrame(TEAM_META[id].role) : 'none')
                     }
+                    size={46}
                   >
-                    {isBot ? (
-                      <AiSparkIcon className="w-6 h-6" />
-                    ) : isGrp ? (
-                      <Users className="w-5.5 h-5.5" />
-                    ) : (
-                      getAvatarInitial(label, id)
-                    )}
-                  </div>
+                    <div
+                      className={`w-[46px] h-[46px] rounded-full flex items-center justify-center font-extrabold text-white text-[17px] shrink-0 ${
+                        isBot
+                          ? 'xz-ai-av'
+                          : isSelf
+                            ? 'bg-gradient-to-br from-[#0f766e] via-[#0284c7] to-[#1e3a8a] border-2 border-white/95 shadow'
+                            : isGrp && (grp?.isOfficial || isOfficialGroupId(id))
+                              ? 'bg-gradient-to-br from-[#0284c7] via-[#059669] to-[#004d38] border-2 border-white/95 shadow'
+                              : isGrp
+                                ? 'bg-gradient-to-br from-[#059669] to-[#00543c] border-2 border-white/90 shadow'
+                                : 'border-2 border-white/90 shadow'
+                      }`}
+                      style={
+                        isBot || isGrp || isSelf
+                          ? undefined
+                          : {
+                              background: `linear-gradient(145deg, hsl(${getAvatarHue(id)} 65% 52%), hsl(${getAvatarHue(id)} 70% 34%))`,
+                            }
+                      }
+                    >
+                      {isBot ? (
+                        <AiSparkIcon className="w-6 h-6" />
+                      ) : isSelf ? (
+                        <Bookmark className="w-5 h-5" />
+                      ) : isGrp && (grp?.isOfficial || isOfficialGroupId(id)) ? (
+                        <ShieldCheck className="w-6 h-6" />
+                      ) : isGrp ? (
+                        <Users className="w-5.5 h-5.5" />
+                      ) : (
+                        getAvatarInitial(label, id)
+                      )}
+                    </div>
+                  </AvatarFrame>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-1 min-w-0">
                         <span className="font-extrabold text-[14.5px] text-[var(--ink)] truncate">{label}</span>
-                        {isGrp && grp?.botEnabled && (
+                        {isGrp && (grp?.isOfficial || isOfficialGroupId(id)) && (
+                          <span className="inline-flex items-center gap-0.5 shrink-0">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#e0f2fe] border border-[#0284c7]/35 text-[#0369a1] text-[9px] font-extrabold tracking-wider">
+                              OFFICIAL
+                            </span>
+                            <BadgeCheck className="w-4 h-4 text-sky-500 fill-sky-100 shrink-0" aria-label="Verified Official" />
+                          </span>
+                        )}
+                        {isGrp && grp?.botEnabled && !(grp?.isOfficial || isOfficialGroupId(id)) && (
                           <span
                             title={t.botActiveShort}
                             className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#ecfdf5] text-[#059669] shrink-0"
@@ -1551,7 +2164,12 @@ export function ChatWorkspace({
                             <Bot className="w-3 h-3" />
                           </span>
                         )}
-                        <RoleInlineLabel id={id} role={role} />
+                        {blockedIds.includes(id) && !isGrp && !isBot && !isSelf && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[9px] font-extrabold shrink-0">
+                            BLOKIR
+                          </span>
+                        )}
+                        {!isSelf && <RoleInlineLabel id={id} role={role} />}
                       </span>
                       <span className="text-[11px] font-mono-id text-[var(--mute)] shrink-0">
                         {last ? formatTimeShort(last.at) : ''}
@@ -1565,9 +2183,13 @@ export function ChatWorkspace({
                       ) : (
                         <span className="text-[12.5px] text-[var(--mute)] truncate">
                           {last?.mine ? '✓ ' : ''}
-                          {isGrp && !last && grp
-                            ? t.groupMembersCount(grp.members.length)
-                            : previewMessage(last)}
+                          {isSelf && !last
+                            ? lang === 'en'
+                              ? 'Personal notes & saved messages'
+                              : 'Catatan pribadi & pesan tersimpan'
+                            : isGrp && !last && grp
+                              ? t.groupMembersCount(grp.members.length)
+                              : previewMessage(last)}
                         </span>
                       )}
                       {unread > 0 && (
@@ -1580,7 +2202,7 @@ export function ChatWorkspace({
                 </button>
 
                 {/* Contact options trigger (placed cleanly beside button with zero overlap) */}
-                {!isBot && !isGrp && (
+                {!isBot && !isGrp && !isSelf && (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1603,26 +2225,190 @@ export function ChatWorkspace({
             </div>
           )}
         </div>
+          </>
+        ) : (
+          /* Dedicated Story View (grouped: 1 card per author!) */
+          <div className="flex-1 overflow-y-auto xz-scroll px-3 pb-28 flex flex-col gap-3">
+            <button
+              type="button"
+              onClick={() => setStoryComposerOpen(true)}
+              className="w-full rounded-[22px] p-3.5 bg-gradient-to-r from-[#0a8a62] to-[#0284c7] text-white shadow-lg flex items-center gap-3.5 cursor-pointer hover:brightness-105 active:scale-[0.99] transition border border-white/40"
+            >
+              <span className="w-12 h-12 rounded-full bg-white/20 border-2 border-white flex items-center justify-center shrink-0">
+                <Plus className="w-6 h-6" />
+              </span>
+              <div className="min-w-0 text-left flex-1">
+                <div className="font-extrabold text-[15px] leading-tight">
+                  {lang === 'en' ? 'Post New Story' : 'Buat Story Baru'}
+                </div>
+                <div className="text-[12px] text-white/85 font-semibold truncate">
+                  {lang === 'en'
+                    ? 'Photo or video · 12 filters · Music (24h)'
+                    : 'Foto / video · 12 filter · Lagu (24 jam)'}
+                </div>
+              </div>
+            </button>
+
+            <div className="px-1 pt-1 flex items-center justify-between">
+              <span className="text-[11px] font-extrabold tracking-widest uppercase text-[var(--ink-soft)]">
+                {lang === 'en' ? 'Recent Updates' : 'Pembaruan Terbaru'}
+              </span>
+              <span className="text-[11px] font-bold text-[var(--mute)]">
+                {storyGroups.length} {lang === 'en' ? 'users' : 'pengguna'}
+              </span>
+            </div>
+
+            {storyGroups.length === 0 ? (
+              <div className="rounded-2xl bg-white/60 border border-white/80 p-6 text-center text-[13px] font-semibold text-[var(--mute)] flex flex-col items-center gap-2">
+                <CircleDashed className="w-8 h-8 text-[#0a8a62]/70" />
+                <span>
+                  {lang === 'en'
+                    ? 'No active stories yet. Share the first moment!'
+                    : 'Belum ada story aktif. Bagikan momen pertamamu!'}
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {storyGroups.map((group) => {
+                  const isMine = group.authorId === user.id;
+                  const latest = group.items[group.items.length - 1];
+                  const latestTime = latest ? formatTimeShort(latest.createdAt) : '';
+                  const count = group.items.length;
+                  return (
+                    <button
+                      key={group.authorId}
+                      type="button"
+                      onClick={() => setStoryViewerAuthorId(group.authorId)}
+                      className="w-full rounded-[22px] p-3 bg-white/72 hover:bg-white/90 border border-white/90 shadow-sm flex items-center gap-3 text-left transition cursor-pointer active:scale-[0.99]"
+                    >
+                      <span
+                        className={`relative p-[3px] rounded-full shrink-0 ${
+                          group.hasUnseen ? 'xz-story-ring' : 'bg-slate-300/90'
+                        }`}
+                      >
+                        <AvatarFrame
+                          frameId={
+                            isMine
+                              ? resolveEffectiveAvatarFrame(user.role, user.avatarFrame)
+                              : group.authorFrame
+                          }
+                          size={44}
+                        >
+                          <span
+                            className="w-11 h-11 rounded-full border-2 border-white flex items-center justify-center text-white font-extrabold text-[15px]"
+                            style={{
+                              background: `linear-gradient(145deg, hsl(${getAvatarHue(group.authorId)} 65% 50%), hsl(${getAvatarHue(group.authorId)} 70% 34%))`,
+                            }}
+                          >
+                            {getAvatarInitial(group.authorName, group.authorId)}
+                          </span>
+                        </AvatarFrame>
+                        {count > 1 && (
+                          <span className="absolute -bottom-0.5 -right-0.5 min-w-[20px] h-5 px-1 rounded-full bg-[#00684a] text-white text-[10.5px] font-extrabold border-2 border-white flex items-center justify-center shadow">
+                            {count}
+                          </span>
+                        )}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold text-[14.5px] text-[var(--ink)] truncate">
+                            {isMine ? (lang === 'en' ? 'My Story' : 'Story Saya') : group.authorName}
+                          </span>
+                          <span className="text-[11px] font-mono-id text-[var(--mute)] shrink-0">
+                            {latestTime}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5 text-[12px] font-semibold text-[var(--mute)]">
+                          <span>
+                            {count} {lang === 'en' ? (count > 1 ? 'stories' : 'story') : 'story'}
+                          </span>
+                          <span>·</span>
+                          <span className="truncate">
+                            {latest?.caption
+                              ? latest.caption
+                              : latest?.mediaType === 'video'
+                                ? 'Video'
+                                : lang === 'en'
+                                  ? 'Photo'
+                                  : 'Foto'}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="w-8 h-8 rounded-full bg-[#00684a]/10 text-[#00684a] flex items-center justify-center shrink-0">
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Modern Floating Pill Switcher [ Chat | Story ] */}
+        <div
+          role="tablist"
+          aria-label="Navigasi sidebar"
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 p-1.5 rounded-full bg-white/88 backdrop-blur-xl border border-white shadow-[0_14px_34px_-10px_rgba(0,48,34,0.45)]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'chat'}
+            onClick={() => setSidebarTab('chat')}
+            className={`px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              sidebarTab === 'chat'
+                ? 'xz-btn-primary shadow-md'
+                : 'text-[var(--ink-soft)] hover:bg-black/5'
+            }`}
+          >
+            <MessageCircle className="w-4 h-4" />
+            <span>Chat</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'story'}
+            onClick={() => setSidebarTab('story')}
+            className={`relative px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              sidebarTab === 'story'
+                ? 'xz-btn-primary shadow-md'
+                : 'text-[var(--ink-soft)] hover:bg-black/5'
+            }`}
+          >
+            <CircleDashed className="w-4 h-4" />
+            <span>Story</span>
+            {unseenStoryGroupCount > 0 && sidebarTab !== 'story' && (
+              <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-extrabold flex items-center justify-center shadow-sm">
+                {unseenStoryGroupCount}
+              </span>
+            )}
+          </button>
+        </div>
 
         {/* Floating Quick Actions */}
-        <button
-          type="button"
-          onClick={() => openChat(BOT_ID)}
-          aria-label="Buka XZURE AI"
-          title="Chat dengan XZURE AI"
-          className="xz-ai-av absolute right-4 bottom-[82px] md:bottom-4 w-12 h-12 rounded-full flex items-center justify-center cursor-pointer active:scale-95 transition z-10"
-        >
-          <AiSparkIcon className="w-6 h-6" />
-        </button>
+        {sidebarTab === 'chat' && (
+          <>
+            <button
+              type="button"
+              onClick={() => openChat(BOT_ID)}
+              aria-label="Buka XZURE AI"
+              title="Chat dengan XZURE AI"
+              className="xz-ai-av absolute right-4 bottom-[82px] md:bottom-[72px] w-11 h-11 rounded-full flex items-center justify-center cursor-pointer active:scale-95 transition z-10"
+            >
+              <AiSparkIcon className="w-5 h-5" />
+            </button>
 
-        <button
-          type="button"
-          onClick={() => setAddContactOpen(true)}
-          aria-label="Cari ID baru"
-          className="xz-btn-primary md:hidden absolute right-4 bottom-4 w-14 h-14 rounded-full flex items-center justify-center cursor-pointer z-10 shadow-lg"
-        >
-          <Plus className="w-6 h-6" />
-        </button>
+            <button
+              type="button"
+              onClick={() => setAddContactOpen(true)}
+              aria-label="Cari ID baru"
+              className="xz-btn-primary md:hidden absolute right-4 bottom-4 w-13 h-13 rounded-full flex items-center justify-center cursor-pointer z-10 shadow-lg"
+            >
+              <Plus className="w-6 h-6" />
+            </button>
+          </>
+        )}
       </aside>
 
       {/* Main Chat Pane */}
@@ -1630,10 +2416,20 @@ export function ChatWorkspace({
         className={`rounded-[26px] sm:rounded-[32px] min-h-0 flex flex-col relative overflow-hidden ${
           currentPeerId ? 'flex' : 'hidden md:flex'
         }`}
-        style={{ background: 'linear-gradient(155deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06) 45%)' }}
+        style={{
+          background: wallpaperUrl
+            ? `url(${wallpaperUrl}) center / cover no-repeat`
+            : 'linear-gradient(155deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06) 45%)',
+        }}
       >
+        {wallpaperUrl && (
+          <div
+            className="pointer-events-none absolute inset-0 bg-[#041d17] z-0"
+            style={{ opacity: Math.min(0.75, Math.max(0, wallpaperDim)) }}
+          />
+        )}
         {!currentPeerId ? (
-          <div className="m-auto xz-glass rounded-[34px] p-10 max-w-[440px] w-[90%] text-center flex flex-col items-center gap-4">
+          <div className="relative z-10 m-auto xz-glass rounded-[34px] p-10 max-w-[440px] w-[90%] text-center flex flex-col items-center gap-4">
             <XZLogo className="w-[74px] h-[74px]" />
             <h2 className="text-[28px] font-extrabold text-[var(--ink)] tracking-tight">XZChat</h2>
             <p className="text-[14.5px] text-[var(--mute)] leading-relaxed">{t.welcomeDesc}</p>
@@ -1656,7 +2452,7 @@ export function ChatWorkspace({
             </div>
           </div>
         ) : (
-          <div className="flex flex-col h-full min-h-0">
+          <div className="relative z-10 flex flex-col h-full min-h-0">
             {/* Chat Room Header */}
             <header className="xz-glass m-2 sm:m-2.5 mb-1.5 rounded-[22px] sm:rounded-[24px] px-2.5 sm:px-3 py-2 flex items-center gap-2 sm:gap-2.5 min-w-0">
               <button
@@ -1668,35 +2464,55 @@ export function ChatWorkspace({
                 <ArrowLeft className="w-4 h-4" />
               </button>
 
-              <div
-                onClick={() => {
-                  if (activeIsGroup && canManageActiveGroup) setGroupInfoOpen(true);
-                }}
-                className={`w-11 h-11 rounded-full flex items-center justify-center font-extrabold text-white shrink-0 ${
-                  currentPeerId === BOT_ID
-                    ? 'xz-ai-av'
-                    : activeIsGroup
-                      ? `bg-gradient-to-br from-[#059669] to-[#00543c] border-2 border-white/90 shadow ${
-                          canManageActiveGroup ? 'cursor-pointer' : ''
-                        }`
-                      : 'border-2 border-white/90 shadow'
-                }`}
-                style={
+              <AvatarFrame
+                frameId={
                   currentPeerId === BOT_ID || activeIsGroup
-                    ? undefined
-                    : {
-                        background: `linear-gradient(145deg, hsl(${getAvatarHue(currentPeerId)} 65% 52%), hsl(${getAvatarHue(currentPeerId)} 70% 34%))`,
-                      }
+                    ? 'none'
+                    : activeSaved?.avatarFrame ||
+                      (TEAM_META[currentPeerId]
+                        ? resolveEffectiveAvatarFrame(TEAM_META[currentPeerId].role)
+                        : 'none')
                 }
+                size={42}
               >
-                {currentPeerId === BOT_ID ? (
-                  <AiSparkIcon className="w-5.5 h-5.5" />
-                ) : activeIsGroup ? (
-                  <Users className="w-5 h-5" />
-                ) : (
-                  getAvatarInitial(getDisplayName(currentPeerId), currentPeerId)
-                )}
-              </div>
+                <div
+                  onClick={() => {
+                    if (activeIsGroup && canManageActiveGroup) setGroupInfoOpen(true);
+                  }}
+                  className={`w-[42px] h-[42px] rounded-full flex items-center justify-center font-extrabold text-white shrink-0 ${
+                    currentPeerId === BOT_ID
+                      ? 'xz-ai-av'
+                      : activeIsOfficial
+                        ? `bg-gradient-to-br from-[#0284c7] via-[#059669] to-[#004d38] border-2 border-white/95 shadow ${
+                            canManageActiveGroup ? 'cursor-pointer' : ''
+                          }`
+                        : activeIsGroup
+                          ? `bg-gradient-to-br from-[#059669] to-[#00543c] border-2 border-white/90 shadow ${
+                              canManageActiveGroup ? 'cursor-pointer' : ''
+                            }`
+                          : 'border-2 border-white/90 shadow'
+                  }`}
+                  style={
+                    currentPeerId === BOT_ID || activeIsGroup
+                      ? undefined
+                      : {
+                          background: `linear-gradient(145deg, hsl(${getAvatarHue(currentPeerId)} 65% 52%), hsl(${getAvatarHue(currentPeerId)} 70% 34%))`,
+                        }
+                  }
+                >
+                  {currentPeerId === BOT_ID ? (
+                    <AiSparkIcon className="w-5.5 h-5.5" />
+                  ) : activeIsSelf ? (
+                    <Bookmark className="w-5 h-5" />
+                  ) : activeIsOfficial ? (
+                    <ShieldCheck className="w-5.5 h-5.5" />
+                  ) : activeIsGroup ? (
+                    <Users className="w-5 h-5" />
+                  ) : (
+                    getAvatarInitial(getDisplayName(currentPeerId), currentPeerId)
+                  )}
+                </div>
+              </AvatarFrame>
 
               <div
                 onClick={() => {
@@ -1708,7 +2524,16 @@ export function ChatWorkspace({
                   <span className="font-extrabold text-[15px] text-[var(--ink)] truncate">
                     {getDisplayName(currentPeerId)}
                   </span>
-                  {activeIsGroup && activeGroup?.botEnabled && (
+                  {activeIsOfficial && (
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#e0f2fe] border border-[#0284c7]/35 px-2 py-0.5 text-[10px] font-extrabold text-[#0369a1]">
+                        <ShieldCheck className="w-3 h-3" />
+                        OFFICIAL
+                      </span>
+                      <BadgeCheck className="w-4.5 h-4.5 text-sky-500 fill-sky-100 shrink-0" aria-label="Verified Official" />
+                    </span>
+                  )}
+                  {activeIsGroup && activeGroup?.botEnabled && !activeIsOfficial && (
                     <span
                       title={lang === 'en' ? 'Anti-Coup Bot On' : 'Bot Anti-Kudeta Aktif'}
                       className="inline-flex items-center gap-1 rounded-full bg-[#ecfdf5] border border-[#10b981]/30 px-1.5 sm:px-2 py-0.5 text-[10px] font-extrabold text-[#047857] shrink-0"
@@ -1717,10 +2542,10 @@ export function ChatWorkspace({
                       <span className="hidden sm:inline">{lang === 'en' ? 'Anti-Coup' : 'Anti-Kudeta'}</span>
                     </span>
                   )}
-                  {activeIsGroup && activeGroup?.onlyAdminChat && (
+                  {activeIsGroup && activeGroup?.onlyAdminChat && !activeIsOfficial && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-[#fff7ed] border border-[#f97316]/35 px-2 py-0.5 text-[10px] font-extrabold text-[#9a3412] shrink-0">
                       <Lock className="w-2.5 h-2.5" />
-                      {lang === 'en' ? 'OOA' : 'OOA'}
+                      OOA
                     </span>
                   )}
                   {!activeIsGroup && (
@@ -1763,6 +2588,12 @@ export function ChatWorkspace({
                         {t.groupMembersCount(activeGroup.members.length)} ·{' '}
                         {activeGroup.botEnabled ? t.botActiveShort : t.botOffShort}
                       </span>
+                    ) : activeIsSelf ? (
+                      <span className="text-[var(--mute)]">
+                        {lang === 'en'
+                          ? 'Saved Messages · Encrypted on this device'
+                          : 'Pesan Tersimpan · Terenkripsi di perangkat ini'}
+                      </span>
                     ) : (
                       <span className="text-[var(--mute)]">
                         {activeIsDraft ? t.draftPrefix : ''}
@@ -1792,6 +2623,114 @@ export function ChatWorkspace({
                     </option>
                   ))}
                 </select>
+              )}
+
+              {currentPeerId !== BOT_ID && !activeIsGroup && !activeIsSelf && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const peerId = currentPeerId;
+                      const peerFrame =
+                        activeSaved?.avatarFrame ||
+                        (TEAM_META[peerId]
+                          ? resolveEffectiveAvatarFrame(TEAM_META[peerId].role)
+                          : undefined);
+                      setActiveCall({
+                        callId: generateUid('call'),
+                        peerId,
+                        peerName: getDisplayName(peerId),
+                        peerAvatarFrame: peerFrame,
+                        kind: 'voice',
+                        direction: 'outgoing',
+                      });
+                    }}
+                    aria-label={t.callVoiceTitle}
+                    title={t.callVoiceTitle}
+                    className="xz-btn-icon w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer text-[#00684a]"
+                  >
+                    <Phone className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const peerId = currentPeerId;
+                      const peerFrame =
+                        activeSaved?.avatarFrame ||
+                        (TEAM_META[peerId]
+                          ? resolveEffectiveAvatarFrame(TEAM_META[peerId].role)
+                          : undefined);
+                      setActiveCall({
+                        callId: generateUid('call'),
+                        peerId,
+                        peerName: getDisplayName(peerId),
+                        peerAvatarFrame: peerFrame,
+                        kind: 'video',
+                        direction: 'outgoing',
+                      });
+                    }}
+                    aria-label={t.callVideoTitle}
+                    title={t.callVideoTitle}
+                    className="xz-btn-icon w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer text-[#0284c7]"
+                  >
+                    <Video className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+
+              {activeIsGroup && activeGroup && (!activeIsOfficial || canManageActiveGroup) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const memberNames: Record<string, string> = {};
+                      for (const mid of activeGroup.members) {
+                        memberNames[mid] = mid === user.id ? user.name : getDisplayName(mid);
+                      }
+                      setActiveCall({
+                        callId: generateUid('gcall'),
+                        peerId: activeGroup.groupId,
+                        peerName: activeGroup.name,
+                        kind: 'voice',
+                        direction: 'outgoing',
+                        isGroup: true,
+                        groupId: activeGroup.groupId,
+                        memberIds: activeGroup.members.filter((m) => m !== SYSTEM_BOT_ID && m !== user.id),
+                        memberNames,
+                      });
+                    }}
+                    aria-label={lang === 'en' ? 'Group Voice Call' : 'Panggilan Suara Grup'}
+                    title={lang === 'en' ? 'Group Voice Call' : 'Panggilan Suara Grup'}
+                    className="xz-btn-icon w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer text-[#00684a]"
+                  >
+                    <Phone className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const memberNames: Record<string, string> = {};
+                      for (const mid of activeGroup.members) {
+                        memberNames[mid] = mid === user.id ? user.name : getDisplayName(mid);
+                      }
+                      setActiveCall({
+                        callId: generateUid('gcall'),
+                        peerId: activeGroup.groupId,
+                        peerName: activeGroup.name,
+                        kind: 'video',
+                        direction: 'outgoing',
+                        isGroup: true,
+                        groupId: activeGroup.groupId,
+                        memberIds: activeGroup.members.filter((m) => m !== SYSTEM_BOT_ID && m !== user.id),
+                        memberNames,
+                      });
+                    }}
+                    aria-label={lang === 'en' ? 'Group Video Call' : 'Video Call Grup'}
+                    title={lang === 'en' ? 'Group Video Call' : 'Video Call Grup'}
+                    className="xz-btn-icon w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer text-[#0284c7]"
+                  >
+                    <Video className="w-4 h-4" />
+                  </button>
+                </>
               )}
 
               {activeIsGroup && canManageActiveGroup && (
@@ -1831,39 +2770,41 @@ export function ChatWorkspace({
                               onClick: () => setGroupInfoOpen(true),
                             },
                           ]
-                        : [
-                            {
-                              label: t.groupLeaveBtn,
-                              icon: <LogOut className="w-4 h-4" />,
-                              danger: true,
-                              onClick: () =>
-                                setConfirmState({
-                                  title: t.groupLeaveBtn,
-                                  message: t.groupLeaveConfirm,
-                                  confirmLabel: t.groupLeaveBtn,
-                                  onConfirm: async () => {
-                                    try {
-                                      await apiFetch(`/api/groups/${encodeURIComponent(peer)}/action`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ subAction: 'leave' }),
-                                      });
-                                      setGroups((prev) => prev.filter((g) => g.groupId !== peer));
-                                      setThreads((prev) => {
-                                        const copy = { ...prev };
-                                        delete copy[peer];
-                                        return copy;
-                                      });
-                                      await deleteThreadMessages(user.id, peer);
-                                      if (currentPeerRef.current === peer) setCurrentPeerId(null);
-                                      showToast(lang === 'en' ? 'You left the group.' : 'Anda keluar dari grup.');
-                                    } catch (err) {
-                                      showToast(err instanceof ApiError ? err.message : 'Gagal keluar dari grup.');
-                                    }
-                                  },
-                                }),
-                            },
-                          ]
-                      : peer !== BOT_ID
+                        : isOfficialGroupId(peer)
+                          ? []
+                          : [
+                              {
+                                label: t.groupLeaveBtn,
+                                icon: <LogOut className="w-4 h-4" />,
+                                danger: true,
+                                onClick: () =>
+                                  setConfirmState({
+                                    title: t.groupLeaveBtn,
+                                    message: t.groupLeaveConfirm,
+                                    confirmLabel: t.groupLeaveBtn,
+                                    onConfirm: async () => {
+                                      try {
+                                        await apiFetch(`/api/groups/${encodeURIComponent(peer)}/action`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ subAction: 'leave' }),
+                                        });
+                                        setGroups((prev) => prev.filter((g) => g.groupId !== peer));
+                                        setThreads((prev) => {
+                                          const copy = { ...prev };
+                                          delete copy[peer];
+                                          return copy;
+                                        });
+                                        await deleteThreadMessages(user.id, peer);
+                                        if (currentPeerRef.current === peer) setCurrentPeerId(null);
+                                        showToast(lang === 'en' ? 'You left the group.' : 'Anda keluar dari grup.');
+                                      } catch (err) {
+                                        showToast(err instanceof ApiError ? err.message : 'Gagal keluar dari grup.');
+                                      }
+                                    },
+                                  }),
+                              },
+                            ]
+                      : peer !== BOT_ID && peer !== user.id
                         ? [
                             {
                               label: saved ? t.renameContact : t.saveContact,
@@ -1879,6 +2820,18 @@ export function ChatWorkspace({
                                   },
                                 ]
                               : []),
+                            {
+                              label: blockedIds.includes(peer)
+                                ? lang === 'en'
+                                  ? 'Unblock Contact'
+                                  : 'Buka Blokir Kontak'
+                                : lang === 'en'
+                                  ? 'Block Contact'
+                                  : 'Blokir Kontak',
+                              icon: <Ban className="w-4 h-4" />,
+                              danger: !blockedIds.includes(peer),
+                              onClick: () => void handleToggleBlock(peer),
+                            },
                           ]
                         : []),
                     {
@@ -1911,7 +2864,7 @@ export function ChatWorkspace({
                           },
                         }),
                     },
-                    ...(peer !== BOT_ID && !isGroupId(peer)
+                    ...(peer !== BOT_ID && peer !== user.id && !isGroupId(peer)
                       ? [
                           {
                             label: t.deleteContact,
@@ -1936,24 +2889,40 @@ export function ChatWorkspace({
               </button>
             </header>
 
-            {/* Pinned Message Banner (Group) */}
+            {/* Pinned Message Banner (Clickable to read full message) */}
             {activeGroup?.pinnedMsg && (
-              <div className="mx-2.5 mb-1 rounded-2xl bg-[#ecfdf5]/92 border border-[#10b981]/35 px-3.5 py-2 flex items-center gap-2.5 shadow-sm">
-                <Pin className="w-4 h-4 text-[#059669] shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#047857]">
-                    {t.pinnedBanner}
+              <div className="relative z-10 mx-2.5 mb-1 rounded-2xl bg-[#ecfdf5]/94 hover:bg-[#d1fae5]/95 border border-[#10b981]/35 pl-3.5 pr-2 py-2 flex items-center gap-2.5 shadow-sm transition">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomPinnedModal(null);
+                    setPinnedModalOpen(true);
+                  }}
+                  className="min-w-0 flex-1 flex items-center gap-2.5 text-left cursor-pointer"
+                  aria-label={lang === 'en' ? 'Open full pinned message' : 'Lihat pesan disematkan secara utuh'}
+                >
+                  <Pin className="w-4 h-4 text-[#059669] shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#047857] flex items-center gap-1.5">
+                      <span>{t.pinnedBanner}</span>
+                      <span className="text-[9.5px] font-semibold lowercase opacity-75">
+                        · {lang === 'en' ? 'tap to read full' : 'ketuk untuk baca utuh'}
+                      </span>
+                    </div>
+                    <div className="text-[12.5px] font-semibold text-[#064e3b] truncate">
+                      {activeGroup.pinnedMsg.text}
+                    </div>
                   </div>
-                  <div className="text-[12.5px] font-semibold text-[#064e3b] truncate">
-                    {activeGroup.pinnedMsg.text}
-                  </div>
-                </div>
+                </button>
                 {canManageActiveGroup && (
                   <button
                     type="button"
-                    onClick={() => void handleGroupPinAction(activeGroup.groupId, 'unpin')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleGroupPinAction(activeGroup.groupId, 'unpin');
+                    }}
                     aria-label={t.unpinMsg}
-                    className="w-7 h-7 rounded-full hover:bg-[#d1fae5] flex items-center justify-center text-[#047857] cursor-pointer shrink-0"
+                    className="w-7 h-7 rounded-full hover:bg-white/75 flex items-center justify-center text-[#047857] cursor-pointer shrink-0"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -1962,7 +2931,7 @@ export function ChatWorkspace({
             )}
 
             {/* Messages Scroll Stream */}
-            <div className="flex-1 min-h-0 overflow-y-auto xz-scroll px-3 sm:px-6 py-3 flex flex-col gap-2.5">
+            <div className="relative z-10 flex-1 min-h-0 overflow-y-auto overflow-x-hidden xz-scroll px-3 sm:px-6 py-3 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={() => setSecurityDialogOpen(true)}
@@ -1987,16 +2956,31 @@ export function ChatWorkspace({
                     {entry.label}
                   </div>
                 ) : (
-                  <MessageBubble
-                    key={entry.msg.id}
-                    message={entry.msg}
-                    userId={user.id}
-                    peerLabel={getDisplayName(currentPeerId)}
-                    isGroup={activeIsGroup}
-                    isHidden={focusedAnchor?.msg.id === entry.msg.id}
-                    canShowMenu={canManageActiveGroup}
-                    onLongPressMine={handleMessageMenu}
-                    onOpenMedia={setMediaViewer}
+                  <div key={entry.msg.id} id={`xz-msg-${entry.msg.id}`} className="flex flex-col min-w-0 max-w-full">
+                    <MessageBubble
+                      message={entry.msg}
+                      userId={user.id}
+                      peerLabel={getDisplayName(currentPeerId)}
+                      isGroup={activeIsGroup}
+                      isHidden={focusedAnchor?.msg.id === entry.msg.id}
+                      canShowMenu={canManageActiveGroup}
+                      onLongPressMine={handleMessageMenu}
+                      onOpenMedia={setMediaViewer}
+                      onOpenPinnedMsg={(pinText, msg) => {
+                        setCustomPinnedModal({
+                          text: pinText,
+                          byId: msg.fromId || SYSTEM_BOT_ID,
+                          at: msg.at,
+                          msgId: msg.id,
+                        });
+                        setPinnedModalOpen(true);
+                      }}
+                      locLabels={{
+                        title: t.locTitle,
+                        openApp: t.locOpenApp,
+                        openWeb: t.locOpenWeb,
+                        pinHint: t.pinViewFullHint,
+                      }}
                     onSaveStickerFav={async (m) => {
                       if (!m.mediaKey) return;
                       const blob = await loadMediaBlob(user.id, m.mediaKey);
@@ -2020,9 +3004,10 @@ export function ChatWorkspace({
                       await refreshStickers();
                       showToast('Stiker disimpan ke favorit.');
                     }}
-                    onOpenContactId={(cid) => void handleQuickSearchId(cid)}
-                    onVotePoll={handleVotePoll}
-                  />
+                      onOpenContactId={(cid) => void handleQuickSearchId(cid)}
+                      onVotePoll={handleVotePoll}
+                    />
+                  </div>
                 )
               )}
 
@@ -2037,17 +3022,61 @@ export function ChatWorkspace({
                 </div>
               )}
 
+              {activeIsGroup && botThinkingGroupId === currentPeerId && (
+                <div className="xz-bot-card self-start rounded-[20px] px-4 py-3 inline-flex items-center gap-2.5 text-[12.5px] font-bold text-cyan-100">
+                  <Bot className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <span className="inline-flex gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-300 xz-dot-1" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 xz-dot-2" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-sky-300 xz-dot-3" />
+                  </span>
+                  <span>{lang === 'en' ? 'Group Guard Bot is thinking…' : 'Bot Penjaga Grup sedang berpikir…'}</span>
+                </div>
+              )}
+
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Composer (or frosted read-only banner when locked by .OOA) */}
-            {!activeGroupSendCheck.allowed ? (
-              <div className="xz-glass m-2 sm:m-2.5 mt-1.5 px-4 py-3.5 rounded-[24px] flex items-center justify-center gap-2.5 text-center border border-[#f97316]/30 bg-[#fff7ed]/85 text-[#9a3412]">
-                <Lock className="w-4 h-4 shrink-0" />
+            {/* Composer (or frosted read-only banner when locked by XZ OFFICIAL, .OOA, or blocked contact) */}
+            {activeIsBlocked ? (
+              <div className="xz-glass m-2 sm:m-2.5 mt-1.5 px-4 py-3 rounded-[24px] flex items-center justify-between gap-3 border border-rose-300/60 bg-rose-50/90 text-rose-900">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Ban className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span className="text-[12.5px] font-bold truncate">
+                    {lang === 'en'
+                      ? 'You blocked this contact. Unblock to send messages or call.'
+                      : 'Anda memblokir kontak ini. Buka blokir untuk mengirim pesan atau menelepon.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleBlock(currentPeerId)}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11.5px] font-extrabold shrink-0 cursor-pointer"
+                >
+                  {lang === 'en' ? 'Unblock' : 'Buka Blokir'}
+                </button>
+              </div>
+            ) : !activeGroupSendCheck.allowed ? (
+              <div
+                className={`xz-glass m-2 sm:m-2.5 mt-1.5 px-4 py-3.5 rounded-[24px] flex items-center justify-center gap-2.5 text-center border ${
+                  activeGroupSendCheck.reason === 'official_only'
+                    ? 'border-[#0284c7]/35 bg-[#e0f2fe]/88 text-[#0c4a6e]'
+                    : 'border-[#f97316]/30 bg-[#fff7ed]/85 text-[#9a3412]'
+                }`}
+              >
+                {activeGroupSendCheck.reason === 'official_only' ? (
+                  <ShieldCheck className="w-4.5 h-4.5 shrink-0 text-[#0284c7]" />
+                ) : (
+                  <Lock className="w-4 h-4 shrink-0" />
+                )}
                 <span className="text-[12.5px] sm:text-[13px] font-bold">
-                  {activeGroupSendCheck.reason === 'muted'
-                    ? t.groupChatMutedBanner
-                    : t.groupChatOnlyAdminBanner}
+                  {activeGroupSendCheck.reason === 'official_only'
+                    ? lang === 'en'
+                      ? 'Official XZ OFFICIAL broadcast channel — only Owner, Right Hand, and Left Hand can send messages.'
+                      : 'Kanal pengumuman resmi XZ OFFICIAL — hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim pesan.'
+                    : activeGroupSendCheck.reason === 'muted'
+                      ? t.groupChatMutedBanner
+                      : t.groupChatOnlyAdminBanner}
                 </span>
               </div>
             ) : (
@@ -2142,7 +3171,7 @@ export function ChatWorkspace({
                 onChange={(e) => {
                   const val = e.target.value;
                   setComposerText(val);
-                  if (currentPeerId && currentPeerId !== BOT_ID && val.trim().length > 0) {
+                  if (currentPeerId && currentPeerId !== BOT_ID && currentPeerId !== user.id && val.trim().length > 0) {
                     const now = Date.now();
                     if (now - lastTypingSentRef.current > 3000) {
                       lastTypingSentRef.current = now;
@@ -2355,10 +3384,44 @@ export function ChatWorkspace({
         lang={lang}
         aiModel={aiModel}
         enterToSend={enterToSend}
+        wallpaperUrl={wallpaperUrl}
+        wallpaperDim={wallpaperDim}
+        chatColorTheme={chatColorTheme}
+        onChangeChatColorTheme={handleChangeChatColorTheme}
         whatsappUrl={config.whatsappChannelUrl}
         onClose={() => setSettingsOpen(false)}
         onChangeLang={onChangeLang}
         onCopyId={() => void handleCopyMyId()}
+        onSelectWallpaper={async (file) => {
+          if (file.size > 15 * 1024 * 1024) {
+            showToast(lang === 'en' ? 'Wallpaper max 15 MB.' : 'Wallpaper maksimal 15 MB.');
+            return;
+          }
+          try {
+            const compressed = await compressImageBlob(file);
+            await saveMediaBlob(user.id, 'pref:wallpaper', compressed);
+            const nextUrl = URL.createObjectURL(compressed);
+            setWallpaperUrl((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return nextUrl;
+            });
+            showToast(lang === 'en' ? 'Chat wallpaper updated!' : 'Latar belakang chat diperbarui!');
+          } catch {
+            showToast(lang === 'en' ? 'Failed to save wallpaper.' : 'Gagal menyimpan wallpaper.');
+          }
+        }}
+        onResetWallpaper={async () => {
+          await saveMediaBlob(user.id, 'pref:wallpaper', new Blob([]));
+          setWallpaperUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return '';
+          });
+          showToast(lang === 'en' ? 'Wallpaper reset to default.' : 'Latar belakang dikembalikan ke default.');
+        }}
+        onChangeWallpaperDim={(dim) => {
+          setWallpaperDim(dim);
+          void savePref(user.id, 'wallpaperDim', dim);
+        }}
         onLogout={() => {
           setSettingsOpen(false);
           onLogout();
@@ -2370,15 +3433,21 @@ export function ChatWorkspace({
             savePref(user.id, 'aiModel', next.aiModel),
             savePref(user.id, 'enterToSend', next.enterToSend),
           ]);
-          if (next.name !== user.name && user.role === 'MEMBER') {
+          const nameChanged = next.name !== user.name && user.role === 'MEMBER';
+          const frameChanged = next.avatarFrame !== resolveEffectiveAvatarFrame(user.role, user.avatarFrame);
+          if (nameChanged || frameChanged) {
             try {
               const res = await apiFetch<{ user: UserProfile }>('/api/auth/profile', {
                 method: 'PATCH',
-                body: JSON.stringify({ name: next.name }),
+                body: JSON.stringify({
+                  ...(nameChanged ? { name: next.name } : {}),
+                  ...(frameChanged ? { avatarFrame: next.avatarFrame } : {}),
+                }),
               });
               onUserUpdate(res.user);
-            } catch {
-              // ignore
+            } catch (err) {
+              showToast(err instanceof ApiError ? err.message : 'Gagal memperbarui profil.');
+              return;
             }
           }
           showToast(lang === 'en' ? 'Settings saved.' : 'Setelan disimpan.');
@@ -2443,6 +3512,131 @@ export function ChatWorkspace({
         }}
         onToast={showToast}
       />
+
+      <XPanelDialog
+        open={xPanelOpen && isTeamMember}
+        user={user}
+        lang={lang}
+        onClose={() => setXPanelOpen(false)}
+        onToast={showToast}
+      />
+
+      {/* Full Pinned Message Modal (supports both group banner & clickable Bot pinned announcements) */}
+      {pinnedModalOpen && (customPinnedModal || activeGroup?.pinnedMsg) && (() => {
+        const pinData = customPinnedModal || {
+          text: activeGroup!.pinnedMsg!.text,
+          byId: activeGroup!.pinnedMsg!.byId,
+          at: activeGroup!.pinnedMsg!.at,
+          msgId: activeGroup!.pinnedMsg!.id,
+        };
+        const closePinModal = () => {
+          setPinnedModalOpen(false);
+          setCustomPinnedModal(null);
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#01241c]/55 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={closePinModal}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={t.pinnedBanner}
+              onClick={(e) => e.stopPropagation()}
+              className="xz-glass w-full max-w-[500px] rounded-[28px] p-5 sm:p-6 flex flex-col gap-3.5 max-h-[85dvh] overflow-hidden"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-[#059669] text-white flex items-center justify-center shrink-0">
+                    <Pin className="w-4.5 h-4.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-[16px] font-extrabold text-[var(--ink)] truncate">
+                      {t.pinnedBanner}
+                    </h3>
+                    <div className="text-[11.5px] font-semibold text-[var(--mute)] truncate">
+                      {activeGroup?.name ? `${activeGroup.name} · ` : ''}
+                      {pinData.byId === SYSTEM_BOT_ID
+                        ? 'Bot Penjaga Grup · ID 0'
+                        : TEAM_META[pinData.byId]?.name || `ID ${pinData.byId}`}{' '}
+                      · {formatTimeShort(pinData.at)}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePinModal}
+                  aria-label={t.close}
+                  className="w-9 h-9 rounded-full bg-white/80 hover:bg-white flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden xz-scroll rounded-2xl bg-white/85 border border-white p-4 text-[14.5px] leading-relaxed text-[var(--ink)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                {renderBoldText(pinData.text)}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(pinData.text).then(
+                      () => {
+                        setCopiedPin(true);
+                        window.setTimeout(() => setCopiedPin(false), 1600);
+                        showToast(lang === 'en' ? 'Pinned message copied!' : 'Pesan disalin!');
+                      },
+                      () => showToast(lang === 'en' ? 'Copy failed.' : 'Gagal menyalin pesan.')
+                    );
+                  }}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-white/85 hover:bg-white border border-white text-[12.5px] font-bold text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedPin ? <Check className="w-3.5 h-3.5 text-[#059669]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{lang === 'en' ? 'Copy' : 'Salin'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetMsgId = pinData.msgId;
+                    closePinModal();
+                    if (targetMsgId) {
+                      window.requestAnimationFrame(() => {
+                        const el = document.getElementById(`xz-msg-${targetMsgId}`);
+                        if (el) {
+                          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        } else {
+                          showToast(
+                            lang === 'en'
+                              ? 'Original message is not stored on this device.'
+                              : 'Pesan asli tidak tersimpan di perangkat ini.'
+                          );
+                        }
+                      });
+                    }
+                  }}
+                  className="xz-btn-primary min-h-[40px] px-4 rounded-xl text-[12.5px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Jump to Message' : 'Ke Pesan'}</span>
+                </button>
+                {canManageActiveGroup && activeGroup && !customPinnedModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closePinModal();
+                      void handleGroupPinAction(activeGroup.groupId, 'unpin');
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#ffe3e8] hover:bg-[#fecdd3] text-[#9f1239] text-[12.5px] font-bold cursor-pointer"
+                  >
+                    {t.unpinMsg}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* End-to-End Security Lock Verification Dialog */}
       {securityDialogOpen && currentPeerId && (
@@ -2534,7 +3728,7 @@ export function ChatWorkspace({
             void saveThreadMessages(user.id, peer, updated);
             return { ...prev, [peer]: updated };
           });
-          if (peer !== BOT_ID) {
+          if (peer !== BOT_ID && peer !== user.id) {
             const isGrp = isGroupId(peer);
             const endpoint = isGrp
               ? `/api/groups/${encodeURIComponent(peer)}/send`
@@ -2570,11 +3764,55 @@ export function ChatWorkspace({
 
       <MediaViewer media={mediaViewer} onClose={() => setMediaViewer(null)} />
 
-      {/* Toast Notification */}
+      <CallOverlay
+        call={activeCall}
+        currentUserId={user.id}
+        currentUserName={user.name}
+        currentUserFrame={resolveEffectiveAvatarFrame(user.role, user.avatarFrame)}
+        incomingSignal={incomingCallSignal}
+        onSignalConsumed={() => setIncomingCallSignal(null)}
+        lang={lang}
+        onSendSignal={async (payload) => {
+          try {
+            await apiFetch('/api/calls/signal', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+          } catch {
+            // ignore transient network drop during ICE exchange
+          }
+        }}
+        onEnd={(note) => {
+          setActiveCall(null);
+          setIncomingCallSignal(null);
+          if (note) showToast(note);
+        }}
+      />
+
+      <StoryComposerModal
+        open={storyComposerOpen}
+        onClose={() => setStoryComposerOpen(false)}
+        onPublish={handlePublishStory}
+      />
+
+      {storyViewerAuthorId !== null && stories.length > 0 && (
+        <StoryViewerModal
+          stories={stories}
+          initialGroupAuthorId={storyViewerAuthorId}
+          currentUserId={user.id}
+          isOwner={user.role === 'OWNER'}
+          mediaUrlMap={storyMediaUrls}
+          onClose={() => setStoryViewerAuthorId(null)}
+          onDelete={handleDeleteStory}
+          onMarkViewed={handleMarkStoryViewed}
+        />
+      )}
+
+      {/* Toast Notification (always above all modals/overlays) */}
       {toast && (
         <div
           role="status"
-          className="fixed top-3 left-1/2 -translate-x-1/2 z-[70] rounded-full bg-white/95 border border-white px-4 sm:px-5 py-2 sm:py-2.5 text-[12.5px] sm:text-[13px] font-bold text-[var(--ink)] shadow-[0_12px_30px_rgba(0,36,26,0.28)] max-w-[92vw] text-center"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[200] rounded-full bg-white/95 border border-white px-4 sm:px-5 py-2 sm:py-2.5 text-[12.5px] sm:text-[13px] font-bold text-[var(--ink)] shadow-[0_12px_30px_rgba(0,36,26,0.28)] max-w-[92vw] text-center pointer-events-none"
         >
           {toast}
         </div>

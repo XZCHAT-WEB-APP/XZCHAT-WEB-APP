@@ -7,24 +7,32 @@ import { GoogleGenAI } from '@google/genai';
 import {
   AI_MODELS,
   DEFAULT_AI_MODEL,
+  MAX_SERVER_MEDIA_RELAY_BYTES,
+  OFFICIAL_GROUP_ID,
+  OFFICIAL_GROUP_NAME,
   ROLE_LABELS,
   ROLE_LIMITS,
   SYSTEM_BOT_ID,
   TEAM_META,
+  VALID_AVATAR_FRAME_IDS,
   WHATSAPP_CHANNEL_URL,
   buildBotMenuText,
   canSendInGroup,
+  canUseAvatarFrame,
   cleanText,
   evaluateAntiCoup,
+  getDefaultAvatarFrame,
   getMaxCharsForRole,
   isGroupId,
+  isOfficialGroupId,
   isUnlimitedQuota,
   isValidUserId,
   parseGroupBotCommand,
+  resolveEffectiveAvatarFrame,
   sanitizeModelId,
   validateContactSearchId,
 } from './src/utils/chatLogic.ts';
-import type { GroupInfo, SavedContact, TeamRole } from './src/types/xzchat.ts';
+import type { AvatarFrameId, CallSignalData, GroupInfo, SavedContact, StickerMeta, TeamRole } from './src/types/xzchat.ts';
 
 dotenv.config();
 
@@ -38,6 +46,27 @@ const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000; // renew when < 15 
 // Persistent JSON data store (no external database required when Firebase is declined).
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const MEDIA_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+const SAFE_INLINE_MIME_PREFIXES = ['image/', 'video/', 'audio/'];
+const BLOCKED_MEDIA_MIMES = new Set([
+  'image/svg+xml',
+  'text/html',
+  'application/xhtml+xml',
+  'application/javascript',
+  'text/javascript',
+]);
+
+interface StoredMediaMeta {
+  mediaId: string;
+  ownerId: string;
+  recipientId?: string;
+  groupId?: string;
+  mime: string;
+  name: string;
+  size: number;
+  createdAt: number;
+}
 
 interface StoredUser {
   id: string;
@@ -46,18 +75,44 @@ interface StoredUser {
   displayName: string;
   email?: string;
   picture?: string;
+  avatarFrame?: AvatarFrameId;
   role: TeamRole;
   provider: 'local' | 'google' | 'team';
   passwordHash?: string;
   passwordSalt?: string;
   createdAt: number;
   lastLoginAt: number;
+  blockedIds?: string[];
+  banUntil?: number | null;
+  banReason?: string;
+  bannedBy?: string;
+}
+
+interface StoredStory {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorRole: TeamRole;
+  authorFrame?: AvatarFrameId;
+  mediaType: 'image' | 'video';
+  mediaId: string;
+  mime: string;
+  caption?: string;
+  filterId: string;
+  musicId: string;
+  musicTitle?: string;
+  musicMediaId?: string;
+  musicMime?: string;
+  replaceVideoAudio?: boolean;
+  createdAt: number;
+  expiresAt: number;
+  viewedBy: string[];
 }
 
 interface StoredRelayMessage {
   fromId: string;
   msgId: string;
-  p2pType: 'new' | 'edit' | 'delete' | 'vote' | 'group_deleted';
+  p2pType: 'new' | 'edit' | 'delete' | 'vote' | 'group_deleted' | 'group_cleared' | 'call_signal';
   kind?: string;
   text?: string;
   lat?: number;
@@ -65,12 +120,18 @@ interface StoredRelayMessage {
   cid?: string;
   enc?: { v: number; iv: string; ct: string };
   poll?: { opts: string[]; multi: boolean; sel?: number[] };
+  callSignal?: CallSignalData;
   at: number;
   isGroup?: boolean;
   groupId?: string;
   groupName?: string;
   groupMeta?: GroupInfo;
   bratText?: string;
+  mediaId?: string;
+  mediaName?: string;
+  mediaMime?: string;
+  mediaSize?: number;
+  stickerMeta?: StickerMeta;
 }
 
 interface StoreShape {
@@ -86,6 +147,8 @@ interface StoreShape {
   quotas: Record<string, number>; // key: `${userId}_${YYYY-MM-DD}`
   globalDailyStats: Record<string, number>; // key: `YYYY-MM-DD`
   revokedTokens: Record<string, number>;
+  mediaMeta: Record<string, StoredMediaMeta>;
+  stories?: StoredStory[];
 }
 
 const DEFAULT_STORE: StoreShape = {
@@ -98,6 +161,8 @@ const DEFAULT_STORE: StoreShape = {
   quotas: {},
   globalDailyStats: {},
   revokedTokens: {},
+  mediaMeta: {},
+  stories: [],
 };
 
 const STORE_BACKUP_PATH = `${STORE_PATH}.bak`;
@@ -119,6 +184,7 @@ function parseStoreJson(filePath: string): StoreShape | null {
       quotas: parsed.quotas ?? {},
       globalDailyStats: parsed.globalDailyStats ?? {},
       revokedTokens: parsed.revokedTokens ?? {},
+      mediaMeta: parsed.mediaMeta ?? {},
     };
   } catch {
     return null;
@@ -301,20 +367,31 @@ if (!store.usersById[SYSTEM_BOT_ID]) {
 }
 store.usernameToId['bot'] = SYSTEM_BOT_ID;
 
+// Server-only Team portal login usernames (never exported into public client JS bundle)
+const TEAM_LOGIN_NAMES: Record<string, string> = {
+  '1': (process.env.OWNER_USERNAME || 'XZURE').trim().toUpperCase(),
+  '2': (process.env.KANAN_USERNAME || 'BLUE').trim().toUpperCase(),
+  '3': (process.env.KIRI_USERNAME || 'RED').trim().toUpperCase(),
+};
+
 for (const [id, meta] of Object.entries(TEAM_META)) {
+  const loginName = TEAM_LOGIN_NAMES[id] || meta.name;
   if (!store.usersById[id]) {
     store.usersById[id] = {
       id,
-      username: meta.name,
-      usernameLower: meta.name.toLowerCase(),
-      displayName: meta.name,
+      username: loginName,
+      usernameLower: loginName.toLowerCase(),
+      displayName: loginName,
+      avatarFrame: getDefaultAvatarFrame(meta.role),
       role: meta.role,
       provider: 'team',
       createdAt: Date.now(),
       lastLoginAt: 0,
     };
+  } else if (!store.usersById[id].avatarFrame) {
+    store.usersById[id].avatarFrame = getDefaultAvatarFrame(meta.role);
   }
-  store.usernameToId[meta.name.toLowerCase()] = id;
+  store.usernameToId[loginName.toLowerCase()] = id;
 }
 ensureTeamMutualContacts();
 persistStore();
@@ -456,6 +533,169 @@ function pruneStaleQuotas(today: string) {
   if (changed) persistStore();
 }
 
+function ensureOfficialGroup(enrollUserId?: string): GroupInfo {
+  let changed = false;
+  let grp = store.groups[OFFICIAL_GROUP_ID];
+  if (!grp) {
+    grp = {
+      groupId: OFFICIAL_GROUP_ID,
+      name: OFFICIAL_GROUP_NAME,
+      ownerId: '1',
+      admins: ['1', '2', '3'],
+      members: ['1', '2', '3'],
+      botEnabled: true,
+      antiKudeta: true,
+      botAllowAll: false,
+      onlyAdminChat: true,
+      mutedIds: [],
+      allowedIds: [],
+      isOfficial: true,
+      createdAt: Date.now(),
+    };
+    store.groups[OFFICIAL_GROUP_ID] = grp;
+    changed = true;
+  } else {
+    if (!grp.isOfficial) {
+      grp.isOfficial = true;
+      changed = true;
+    }
+    if (!grp.onlyAdminChat) {
+      grp.onlyAdminChat = true;
+      changed = true;
+    }
+    if (grp.name !== OFFICIAL_GROUP_NAME) {
+      grp.name = OFFICIAL_GROUP_NAME;
+      changed = true;
+    }
+    for (const tid of ['1', '2', '3']) {
+      if (!grp.admins.includes(tid)) {
+        grp.admins.push(tid);
+        changed = true;
+      }
+      if (!grp.members.includes(tid)) {
+        grp.members.push(tid);
+        changed = true;
+      }
+    }
+  }
+
+  const allIds = enrollUserId ? [enrollUserId] : Object.keys(store.usersById);
+  for (const uid of allIds) {
+    if (uid === SYSTEM_BOT_ID || !isValidUserId(uid)) continue;
+    if (!grp.members.includes(uid)) {
+      grp.members.push(uid);
+      changed = true;
+    }
+  }
+
+  if (changed) persistStore();
+  return grp;
+}
+
+ensureOfficialGroup();
+
+function sanitizeStickerMeta(raw: unknown): StickerMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const mime = typeof r.mime === 'string' ? cleanText(r.mime, 64) : 'image/png';
+  return {
+    vid: Boolean(r.vid),
+    snd: Boolean(r.snd),
+    mime: BLOCKED_MEDIA_MIMES.has(mime.toLowerCase()) ? 'image/png' : mime,
+    amime: typeof r.amime === 'string' ? cleanText(r.amime, 64) : undefined,
+    asize: typeof r.asize === 'number' && Number.isFinite(r.asize) && r.asize >= 0 ? Math.min(r.asize, MAX_SERVER_MEDIA_RELAY_BYTES) : undefined,
+    mediaId: typeof r.mediaId === 'string' && MEDIA_ID_PATTERN.test(r.mediaId) ? r.mediaId : undefined,
+    loop: false,
+  };
+}
+
+function sanitizeMediaMime(raw: unknown): string {
+  const mime = String(raw || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (!mime || BLOCKED_MEDIA_MIMES.has(mime) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime)) {
+    return 'application/octet-stream';
+  }
+  return mime;
+}
+
+function verifySafeMediaMime(buf: Buffer, declaredMime: string): string {
+  const clean = sanitizeMediaMime(declaredMime);
+  if (clean === 'application/octet-stream') return clean;
+  if (buf.length < 12) return 'application/octet-stream';
+  const headText = buf.subarray(0, 128).toString('utf8').toLowerCase().trimStart();
+  if (
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<svg') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('<?xml')
+  ) {
+    return 'application/octet-stream';
+  }
+  const b0 = buf[0];
+  const b1 = buf[1];
+  const b2 = buf[2];
+  const b3 = buf[3];
+  const isPng = b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47;
+  const isJpeg = b0 === 0xff && b1 === 0xd8 && b2 === 0xff;
+  const isGif = b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38;
+  const isRiff = b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46;
+  const isWebp = isRiff && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  const isWav = isRiff && buf.subarray(8, 12).toString('ascii') === 'WAVE';
+  const isFtyp = buf.subarray(4, 8).toString('ascii') === 'ftyp';
+  const isEbml = b0 === 0x1a && b1 === 0x45 && b2 === 0xdf && b3 === 0xa3;
+  const isOgg = b0 === 0x4f && b1 === 0x67 && b2 === 0x67 && b3 === 0x53;
+  const isMp3 = (b0 === 0x49 && b1 === 0x44 && b2 === 0x33) || (b0 === 0xff && (b1 & 0xe0) === 0xe0);
+  if (clean.startsWith('image/')) {
+    if (isPng || isJpeg || isGif || isWebp || isFtyp) return clean;
+    return 'application/octet-stream';
+  }
+  if (clean.startsWith('video/')) {
+    if (isFtyp || isEbml || isOgg) return clean;
+    return 'application/octet-stream';
+  }
+  if (clean.startsWith('audio/')) {
+    if (isMp3 || isWav || isOgg || isEbml || isFtyp) return clean;
+    return 'application/octet-stream';
+  }
+  return clean;
+}
+
+const DUMMY_PW_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_PW_HASH = crypto.scryptSync('xz_dummy_timing_guard_secret', DUMMY_PW_SALT, 64).toString('hex');
+
+const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isUserBanned(u: StoredUser | undefined): boolean {
+  if (!u || !u.banUntil) return false;
+  if (u.banUntil === -1) return true;
+  if (u.banUntil > Date.now()) return true;
+  // Auto-clear expired ban
+  u.banUntil = null;
+  u.banReason = undefined;
+  u.bannedBy = undefined;
+  return false;
+}
+
+function formatBanError(u: StoredUser): string {
+  const reasonPart = u.banReason ? ` Alasan: ${u.banReason}` : '';
+  if (u.banUntil === -1) {
+    return `Akun Anda telah diban permanen oleh Owner.${reasonPart}`;
+  }
+  const untilStr = u.banUntil
+    ? new Date(u.banUntil).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })
+    : '';
+  return `Akun Anda sedang diban hingga ${untilStr}.${reasonPart}`;
+}
+
+function isHiddenTeamId(id: string): boolean {
+  return id === '1' || id === '2' || id === '3';
+}
+
+function isBlockedBy(recipientId: string, senderId: string): boolean {
+  const recipient = store.usersById[recipientId];
+  return Boolean(recipient?.blockedIds?.includes(senderId));
+}
+
 function serializeUser(u: StoredUser) {
   const today = todayKey();
   pruneStaleQuotas(today);
@@ -467,6 +707,7 @@ function serializeUser(u: StoredUser) {
     name: u.displayName || u.username,
     email: u.email,
     picture: u.picture,
+    avatarFrame: resolveEffectiveAvatarFrame(u.role, u.avatarFrame),
     role: u.role,
     roleLabel: ROLE_LABELS[u.role],
     dailyLimit: unlimited ? -1 : limit,
@@ -474,6 +715,9 @@ function serializeUser(u: StoredUser) {
     remainingToday: unlimited ? -1 : Math.max(0, limit - used),
     isUnlimited: unlimited,
     provider: u.provider,
+    blockedIds: Array.isArray(u.blockedIds) ? u.blockedIds : [],
+    banUntil: isUserBanned(u) ? u.banUntil : null,
+    banReason: isUserBanned(u) ? u.banReason : undefined,
   };
 }
 
@@ -653,14 +897,29 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     res.status(401).json({ error: 'Akun tidak ditemukan.' });
     return;
   }
-  // CSRF guard for cookie-authenticated mutations
+  if (isUserBanned(user)) {
+    clearSessionCookie(res, req);
+    res.status(403).json({ error: formatBanError(user), banned: true });
+    return;
+  }
+  // Strict CSRF guard for cookie-authenticated mutations
   const usedBearer = (req.headers.authorization || '').startsWith('Bearer ');
   if (!usedBearer && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     const xReq = req.headers['x-requested-with'];
-    const origin = req.headers.origin;
-    const host = req.headers['x-forwarded-host'] || req.headers.host || '';
-    const sameOrigin = origin ? origin.includes(String(host).split(',')[0].trim()) : false;
-    if (!xReq && !sameOrigin) {
+    const originHeader = req.headers.origin;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    let exactSameOrigin = false;
+    if (originHeader && expectedHost) {
+      try {
+        exactSameOrigin = new URL(originHeader).host.toLowerCase() === expectedHost;
+      } catch {
+        exactSameOrigin = false;
+      }
+    }
+    if (!xReq && !exactSameOrigin) {
       res.status(403).json({ error: 'Permintaan tidak sah.' });
       return;
     }
@@ -690,10 +949,20 @@ app.set('trust proxy', 1);
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self)');
-  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self), payment=(), usb=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('X-Download-Options', 'noopen');
+  if (isHttpsRequest(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  }
+  if (isProd) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' https://accounts.google.com https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' blob: data: https://lh3.googleusercontent.com https://*.googleusercontent.com; media-src 'self' blob: data:; connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com https://challenges.cloudflare.com; frame-src 'self' https://accounts.google.com https://challenges.cloudflare.com https://www.openstreetmap.org; frame-ancestors 'self' https://aistudio.google.com https://*.google.com; base-uri 'self'; form-action 'self'; object-src 'none'"
+    );
+  }
   if (req.path.startsWith('/api/') || req.path === '/sw.js') {
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
@@ -736,9 +1005,19 @@ app.use('/api/captcha', createRateLimiter(25, 60_000));
 app.use('/api/users', createRateLimiter(35, 60_000));
 app.use('/api/messages', createRateLimiter(180, 60_000));
 app.use('/api/groups', createRateLimiter(120, 60_000));
+app.use('/api/team', createRateLimiter(30, 60_000));
+app.use('/api/media', createRateLimiter(40, 60_000));
+app.use('/api/calls', createRateLimiter(120, 60_000));
 app.use('/api/ai', createRateLimiter(30, 60_000));
 
-app.use(express.json({ limit: '8mb' }));
+const defaultJsonParser = express.json({ limit: '8mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/media/upload') {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
 
 // Public client config (no private secrets)
 app.get('/api/config', (_req, res) => {
@@ -821,6 +1100,7 @@ app.post('/api/auth/register', async (req, res) => {
   };
   store.usersById[id] = user;
   store.usernameToId[lower] = id;
+  ensureOfficialGroup(id);
   persistStore();
 
   const token = issueSession(res, user, req);
@@ -853,8 +1133,9 @@ app.post('/api/auth/login', async (req, res) => {
   const uid = store.usernameToId[lower];
   const user = uid ? store.usersById[uid] : undefined;
 
-  // Never reveal whether a username belongs to the Team portal
+  // Never reveal whether a username belongs to the Team portal (uniform timing guard)
   if (!user || user.role !== 'MEMBER' || !user.passwordHash || !user.passwordSalt) {
+    verifyPassword(password, DUMMY_PW_HASH, DUMMY_PW_SALT);
     recordAuthFailure(failKey);
     res.status(401).json({ error: 'Nama pengguna atau kata sandi salah.' });
     return;
@@ -865,6 +1146,11 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
   clearAuthFailures(failKey);
+
+  if (isUserBanned(user)) {
+    res.status(403).json({ error: formatBanError(user), banned: true });
+    return;
+  }
 
   user.lastLoginAt = Date.now();
   persistStore();
@@ -930,16 +1216,21 @@ app.post('/api/auth/team-login', async (req, res) => {
     res.status(429).json({ error: 'Terlalu banyak percobaan salah. Coba lagi dalam 5 menit.' });
     return;
   }
-  if (isPortalConfigured()) {
-    const portalToken = typeof body.portalToken === 'string' ? body.portalToken.trim() : '';
-    const parsedPortal = verifyToken<{ purpose: string; exp: number }>(portalToken);
-    if (!parsedPortal || parsedPortal.purpose !== 'team_portal' || parsedPortal.exp < Date.now()) {
-      res.status(403).json({
-        error: 'Sesi akses Portal Tim tidak valid atau berakhir. Masukkan sandi Portal kembali.',
-        needsPortal: true,
-      });
-      return;
-    }
+  if (!isPortalConfigured()) {
+    res.status(503).json({
+      error: 'Akses Portal Tim belum diaktifkan oleh administrator.',
+      needsPortal: true,
+    });
+    return;
+  }
+  const portalToken = typeof body.portalToken === 'string' ? body.portalToken.trim() : '';
+  const parsedPortal = verifyToken<{ purpose: string; exp: number }>(portalToken);
+  if (!parsedPortal || parsedPortal.purpose !== 'team_portal' || parsedPortal.exp < Date.now()) {
+    res.status(403).json({
+      error: 'Sesi akses Portal Tim tidak valid atau berakhir. Masukkan sandi Portal kembali.',
+      needsPortal: true,
+    });
+    return;
   }
 
   const captchaCheck = await verifyCaptchaPayload(req, body);
@@ -956,8 +1247,9 @@ app.post('/api/auth/team-login', async (req, res) => {
     return;
   }
 
-  const entry = Object.entries(TEAM_META).find(([, m]) => m.name === username);
+  const entry = Object.entries(TEAM_LOGIN_NAMES).find(([, name]) => name === username);
   if (!entry) {
+    verifyPassword(password, DUMMY_PW_HASH, DUMMY_PW_SALT);
     recordAuthFailure(failKey);
     res.status(401).json({ error: 'Username atau kata sandi Tim salah.' });
     return;
@@ -985,6 +1277,11 @@ app.post('/api/auth/team-login', async (req, res) => {
     return;
   }
   clearAuthFailures(failKey);
+
+  if (isUserBanned(user)) {
+    res.status(403).json({ error: formatBanError(user), banned: true });
+    return;
+  }
 
   user.lastLoginAt = Date.now();
   persistStore();
@@ -1060,8 +1357,10 @@ app.post('/api/auth/google', async (req, res) => {
         };
         store.usersById[id] = user;
         store.emailToId[email] = id;
+        ensureOfficialGroup(id);
       }
     }
+    ensureOfficialGroup(user.id);
     persistStore();
     const token = issueSession(res, user, req);
     res.json({ token, user: serializeUser(user) });
@@ -1100,13 +1399,32 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
   const user = req.user!;
-  if (user.role === 'MEMBER') {
-    const newName = cleanText((req.body || {}).name, 24);
+  const body = (req.body || {}) as Record<string, unknown>;
+  let dirty = false;
+
+  if (user.role === 'MEMBER' && typeof body.name === 'string') {
+    const newName = cleanText(body.name, 24);
     if (newName) {
       user.displayName = newName;
-      persistStore();
+      dirty = true;
     }
   }
+
+  if (body.avatarFrame !== undefined) {
+    const requestedFrame = typeof body.avatarFrame === 'string' ? body.avatarFrame.trim() : '';
+    if (!VALID_AVATAR_FRAME_IDS.has(requestedFrame)) {
+      res.status(400).json({ error: 'Bingkai avatar tidak valid.' });
+      return;
+    }
+    if (!canUseAvatarFrame(user.role, requestedFrame)) {
+      res.status(403).json({ error: 'Bingkai avatar ini khusus Owner atau Tim resmi.' });
+      return;
+    }
+    user.avatarFrame = requestedFrame as AvatarFrameId;
+    dirty = true;
+  }
+
+  if (dirty) persistStore();
   res.json({ user: serializeUser(user) });
 });
 
@@ -1134,7 +1452,7 @@ app.get('/api/users/search', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const target = store.usersById[check.targetId];
-  if (!target) {
+  if (!target || (req.user!.role === 'MEMBER' && isHiddenTeamId(target.id))) {
     res.status(404).json({ error: `ID ${check.targetId} belum terdaftar di XZChat.` });
     return;
   }
@@ -1145,6 +1463,7 @@ app.get('/api/users/search', requireAuth, (req: AuthedRequest, res) => {
     isTeam,
     role: target.role,
     roleLabel: ROLE_LABELS[target.role],
+    avatarFrame: resolveEffectiveAvatarFrame(target.role, target.avatarFrame),
     // Privacy rule: non-team accounts show ONLY numeric ID on search
     displayLabel: isTeam ? target.displayName : `ID ${target.id}`,
   });
@@ -1158,11 +1477,13 @@ app.get('/api/contacts', requireAuth, (req: AuthedRequest, res) => {
   const map = store.contactsByUser[req.user!.id] || {};
   const list = Object.values(map).map((c) => {
     const meta = TEAM_META[c.contactId];
+    const u = store.usersById[c.contactId];
     return {
       ...c,
       isTeam: Boolean(meta),
       role: meta ? meta.role : 'MEMBER',
       roleLabel: meta ? meta.roleLabel : 'Member',
+      avatarFrame: u ? resolveEffectiveAvatarFrame(u.role, u.avatarFrame) : 'none',
     };
   });
   res.json({ contacts: list });
@@ -1204,6 +1525,7 @@ app.post('/api/contacts', requireAuth, (req: AuthedRequest, res) => {
       isTeam: Boolean(meta),
       role: meta ? meta.role : 'MEMBER',
       roleLabel: meta ? meta.roleLabel : 'Member',
+      avatarFrame: resolveEffectiveAvatarFrame(target.role, target.avatarFrame),
     },
   });
 });
@@ -1231,6 +1553,10 @@ app.post('/api/messages/send', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: `ID ${check.targetId} belum terdaftar.` });
     return;
   }
+  if (isBlockedBy(check.targetId, req.user!.id)) {
+    res.status(403).json({ error: 'Tidak dapat mengirim pesan karena Anda diblokir oleh pengguna ini.' });
+    return;
+  }
 
   const p2pType = (body.p2pType as StoredRelayMessage['p2pType']) || 'new';
   if (!['new', 'edit', 'delete', 'vote'].includes(p2pType)) {
@@ -1256,6 +1582,14 @@ app.post('/api/messages/send', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  const rawMediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
+  const validMediaId = MEDIA_ID_PATTERN.test(rawMediaId) ? rawMediaId : undefined;
+  const mediaMeta = validMediaId ? store.mediaMeta[validMediaId] : undefined;
+  if (validMediaId && mediaMeta && mediaMeta.ownerId !== req.user!.id) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan media ini.' });
+    return;
+  }
+
   const relayMsg: StoredRelayMessage = {
     fromId: req.user!.id,
     msgId,
@@ -1266,6 +1600,11 @@ app.post('/api/messages/send', requireAuth, (req: AuthedRequest, res) => {
     lat: typeof body.lat === 'number' && Math.abs(body.lat) <= 90 ? body.lat : undefined,
     lon: typeof body.lon === 'number' && Math.abs(body.lon) <= 180 ? body.lon : undefined,
     cid: typeof body.cid === 'string' ? cleanText(body.cid, 6) : undefined,
+    mediaId: mediaMeta ? mediaMeta.mediaId : validMediaId,
+    mediaName: mediaMeta ? mediaMeta.name : typeof body.mediaName === 'string' ? cleanText(body.mediaName, 120) : undefined,
+    mediaMime: mediaMeta ? mediaMeta.mime : typeof body.mediaMime === 'string' ? sanitizeMediaMime(body.mediaMime) : undefined,
+    mediaSize: mediaMeta ? mediaMeta.size : typeof body.mediaSize === 'number' && body.mediaSize >= 0 ? Math.min(body.mediaSize, MAX_SERVER_MEDIA_RELAY_BYTES) : undefined,
+    stickerMeta: sanitizeStickerMeta(body.stickerMeta),
     poll:
       body.poll && typeof body.poll === 'object'
         ? {
@@ -1285,13 +1624,468 @@ app.post('/api/messages/send', requireAuth, (req: AuthedRequest, res) => {
     at: Date.now(),
   };
 
+  const targetUser = store.usersById[check.targetId];
+  const recipientBanned = isUserBanned(targetUser);
   if (!store.inboxes[check.targetId]) store.inboxes[check.targetId] = [];
-  store.inboxes[check.targetId].push(relayMsg);
-  if (store.inboxes[check.targetId].length > 200) {
-    store.inboxes[check.targetId] = store.inboxes[check.targetId].slice(-200);
+  if (!recipientBanned) {
+    store.inboxes[check.targetId].push(relayMsg);
+    if (store.inboxes[check.targetId].length > 200) {
+      store.inboxes[check.targetId] = store.inboxes[check.targetId].slice(-200);
+    }
+    persistStore();
+  }
+  res.json({
+    ok: true,
+    msgId,
+    ...(recipientBanned ? { recipientBanned: true, deliveryStatus: 'single' } : {}),
+  });
+});
+
+// ================= X PANEL (TEAM-ONLY MEMBER ACCOUNT MANAGEMENT) =================
+app.get('/api/team/members', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role === 'MEMBER') {
+    res.status(403).json({ error: 'Khusus Owner, Tangan Kanan, dan Tangan Kiri.' });
+    return;
+  }
+  const members = Object.values(store.usersById)
+    .filter((u) => u.id !== SYSTEM_BOT_ID)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, 200)
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      role: u.role,
+      roleLabel: ROLE_LABELS[u.role] || 'Member',
+      avatarFrame: resolveEffectiveAvatarFrame(u.role, u.avatarFrame),
+      createdAt: u.createdAt || 0,
+      lastLoginAt: u.lastLoginAt || 0,
+      isBanned: isUserBanned(u),
+      banUntil: isUserBanned(u) ? u.banUntil : null,
+      banReason: isUserBanned(u) ? u.banReason : undefined,
+      bannedBy: isUserBanned(u) ? u.bannedBy : undefined,
+    }));
+  res.json({ ok: true, total: Object.keys(store.usersById).length, members });
+});
+
+// ================= OWNER-ONLY BAN / UNBAN SYSTEM =================
+app.get('/api/owner/bans', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role !== 'OWNER') {
+    res.status(403).json({ error: 'Fitur Ban/Unban khusus Owner.' });
+    return;
+  }
+  const bans = Object.values(store.usersById)
+    .filter((u) => isUserBanned(u))
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      role: u.role,
+      roleLabel: ROLE_LABELS[u.role] || 'Member',
+      banUntil: u.banUntil,
+      banReason: u.banReason || '',
+      bannedBy: u.bannedBy || req.user!.id,
+    }));
+  res.json({ ok: true, bans });
+});
+
+app.post('/api/owner/ban', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role !== 'OWNER') {
+    res.status(403).json({ error: 'Fitur Ban khusus Owner.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const targetId = String(body.targetId || '').replace(/\s+/g, '');
+  const target = store.usersById[targetId];
+  if (!target || targetId === SYSTEM_BOT_ID) {
+    res.status(404).json({ error: `ID ${targetId || '?'} tidak ditemukan.` });
+    return;
+  }
+  if (targetId === req.user!.id || target.role === 'OWNER') {
+    res.status(400).json({ error: 'Owner tidak dapat memban dirinya sendiri.' });
+    return;
+  }
+  const unit = String(body.durationUnit || 'day');
+  const rawVal = Number(body.durationValue || 1);
+  const val = Number.isFinite(rawVal) && rawVal > 0 ? Math.min(Math.floor(rawVal), 3650) : 1;
+  let banUntil: number;
+  if (unit === 'permanent') {
+    banUntil = -1;
+  } else if (unit === 'month') {
+    banUntil = Date.now() + val * 30 * 86_400_000;
+  } else if (unit === 'week') {
+    banUntil = Date.now() + val * 7 * 86_400_000;
+  } else {
+    banUntil = Date.now() + val * 86_400_000;
+  }
+  target.banUntil = banUntil;
+  target.banReason = cleanText(body.reason, 160) || 'Melanggar aturan XZChat.';
+  target.bannedBy = req.user!.id;
+  persistStore();
+  res.json({
+    ok: true,
+    banned: {
+      id: target.id,
+      username: target.username,
+      displayName: target.displayName,
+      role: target.role,
+      banUntil: target.banUntil,
+      banReason: target.banReason,
+    },
+  });
+});
+
+app.post('/api/owner/unban', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role !== 'OWNER') {
+    res.status(403).json({ error: 'Fitur Unban khusus Owner.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawTarget = body.target;
+  const unbannedIds: string[] = [];
+
+  if (typeof rawTarget === 'string' && rawTarget.trim().toUpperCase() === 'ALL') {
+    for (const u of Object.values(store.usersById)) {
+      if (isUserBanned(u)) {
+        u.banUntil = null;
+        u.banReason = undefined;
+        u.bannedBy = undefined;
+        unbannedIds.push(u.id);
+      }
+    }
+  } else {
+    const rawList = Array.isArray(rawTarget)
+      ? rawTarget.map((v) => String(v).trim())
+      : String(rawTarget || '')
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+    if (rawList.length === 0) {
+      res.status(400).json({ error: 'Masukkan ID target atau ketik ALL untuk unban semua.' });
+      return;
+    }
+    for (const id of rawList) {
+      const u = store.usersById[id];
+      if (u && isUserBanned(u)) {
+        u.banUntil = null;
+        u.banReason = undefined;
+        u.bannedBy = undefined;
+        unbannedIds.push(u.id);
+      }
+    }
   }
   persistStore();
-  res.json({ ok: true, msgId });
+  res.json({ ok: true, count: unbannedIds.length, unbannedIds });
+});
+
+// ================= BLOCK / UNBLOCK CONTACT (ALL ROLES) =================
+app.get('/api/contacts/blocked', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ ok: true, blockedIds: Array.isArray(req.user!.blockedIds) ? req.user!.blockedIds : [] });
+});
+
+app.post('/api/contacts/block', requireAuth, (req: AuthedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const targetId = String(body.targetId || '').trim();
+  if (!targetId || targetId === req.user!.id || targetId === SYSTEM_BOT_ID) {
+    res.status(400).json({ error: 'Target blokir tidak valid.' });
+    return;
+  }
+  if (!Array.isArray(req.user!.blockedIds)) req.user!.blockedIds = [];
+  if (!req.user!.blockedIds.includes(targetId)) {
+    req.user!.blockedIds.push(targetId);
+    persistStore();
+  }
+  res.json({ ok: true, blockedIds: req.user!.blockedIds });
+});
+
+app.post('/api/contacts/unblock', requireAuth, (req: AuthedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const targetId = String(body.targetId || '').trim();
+  if (!Array.isArray(req.user!.blockedIds)) req.user!.blockedIds = [];
+  req.user!.blockedIds = req.user!.blockedIds.filter((id) => id !== targetId);
+  persistStore();
+  res.json({ ok: true, blockedIds: req.user!.blockedIds });
+});
+
+// ================= 24H STORIES (PHOTO / VIDEO + FILTERS + MUSIC) =================
+function pruneExpiredStories() {
+  if (!Array.isArray(store.stories)) {
+    store.stories = [];
+    return;
+  }
+  const now = Date.now();
+  store.stories = store.stories.filter((s) => s.expiresAt > now);
+}
+
+app.get('/api/stories', requireAuth, (req: AuthedRequest, res) => {
+  pruneExpiredStories();
+  const me = req.user!;
+  const myBlocked = new Set(me.blockedIds || []);
+  const visible = (store.stories || [])
+    .filter((s) => !myBlocked.has(s.authorId) && !isBlockedBy(s.authorId, me.id))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  res.json({ ok: true, stories: visible });
+});
+
+app.post('/api/stories', requireAuth, (req: AuthedRequest, res) => {
+  pruneExpiredStories();
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawMediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
+  if (!MEDIA_ID_PATTERN.test(rawMediaId)) {
+    res.status(400).json({ error: 'Media story tidak valid.' });
+    return;
+  }
+  const meta = store.mediaMeta[rawMediaId];
+  if (meta && meta.ownerId !== req.user!.id) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan media ini.' });
+    return;
+  }
+  const musicMediaIdRaw = typeof body.musicMediaId === 'string' ? body.musicMediaId.trim() : '';
+  const musicMediaId = MEDIA_ID_PATTERN.test(musicMediaIdRaw) ? musicMediaIdRaw : undefined;
+  if (musicMediaId && store.mediaMeta[musicMediaId] && store.mediaMeta[musicMediaId].ownerId !== req.user!.id) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan audio ini.' });
+    return;
+  }
+
+  const now = Date.now();
+  const story: StoredStory = {
+    id: `sty_${now.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    authorId: req.user!.id,
+    authorName: req.user!.displayName || req.user!.username,
+    authorRole: req.user!.role,
+    authorFrame: resolveEffectiveAvatarFrame(req.user!.role, req.user!.avatarFrame),
+    mediaType: body.mediaType === 'video' ? 'video' : 'image',
+    mediaId: rawMediaId,
+    mime: meta?.mime || sanitizeMediaMime(typeof body.mime === 'string' ? body.mime : 'image/jpeg'),
+    caption: cleanText(body.caption, 220) || undefined,
+    filterId: cleanText(body.filterId, 24) || 'normal',
+    musicId: cleanText(body.musicId, 32) || 'none',
+    musicTitle: cleanText(body.musicTitle, 64) || undefined,
+    musicMediaId,
+    musicMime: musicMediaId ? store.mediaMeta[musicMediaId]?.mime || 'audio/mpeg' : undefined,
+    replaceVideoAudio: Boolean(body.replaceVideoAudio),
+    createdAt: now,
+    expiresAt: now + 24 * 60 * 60 * 1000,
+    viewedBy: [req.user!.id],
+  };
+  if (!Array.isArray(store.stories)) store.stories = [];
+  store.stories.unshift(story);
+  if (store.stories.length > 150) store.stories = store.stories.slice(0, 150);
+  persistStore();
+  res.status(201).json({ ok: true, story });
+});
+
+app.post('/api/stories/:storyId/view', requireAuth, (req: AuthedRequest, res) => {
+  pruneExpiredStories();
+  const storyId = String(req.params.storyId || '').trim();
+  const story = (store.stories || []).find((s) => s.id === storyId);
+  if (!story) {
+    res.status(404).json({ error: 'Story tidak ditemukan atau sudah kedaluwarsa.' });
+    return;
+  }
+  if (!story.viewedBy.includes(req.user!.id)) {
+    story.viewedBy.push(req.user!.id);
+    persistStore();
+  }
+  res.json({ ok: true });
+});
+
+app.delete('/api/stories/:storyId', requireAuth, (req: AuthedRequest, res) => {
+  pruneExpiredStories();
+  const storyId = String(req.params.storyId || '').trim();
+  const idx = (store.stories || []).findIndex((s) => s.id === storyId);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Story tidak ditemukan.' });
+    return;
+  }
+  const target = store.stories![idx];
+  if (target.authorId !== req.user!.id && req.user!.role !== 'OWNER') {
+    res.status(403).json({ error: 'Tidak memiliki izin menghapus story ini.' });
+    return;
+  }
+  store.stories!.splice(idx, 1);
+  persistStore();
+  res.json({ ok: true, deletedId: storyId });
+});
+
+app.post('/api/team/create-member', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role === 'MEMBER') {
+    res.status(403).json({ error: 'Akses X Panel khusus Owner, Tangan Kanan, dan Tangan Kiri.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const username = cleanText(body.username, 24);
+  const displayName = cleanText(body.displayName, 32) || username;
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (username.length < 2) {
+    res.status(400).json({ error: 'Username wajib diisi (minimal 2 karakter).' });
+    return;
+  }
+  if (password.length < 6) {
+    res.status(400).json({ error: 'Kata sandi wajib diisi (minimal 6 karakter).' });
+    return;
+  }
+  const lower = username.toLowerCase();
+  if (
+    lower === 'test' ||
+    lower === 'xzure_ai' ||
+    lower === 'bot' ||
+    Object.values(TEAM_LOGIN_NAMES).some((n) => n.toLowerCase() === lower) ||
+    store.usernameToId[lower]
+  ) {
+    res.status(409).json({ error: 'Username sudah digunakan atau dicadangkan.' });
+    return;
+  }
+  const id = allocateMemberId();
+  const { hash, salt } = hashPassword(password);
+  const now = Date.now();
+  const newUser: StoredUser = {
+    id,
+    username,
+    usernameLower: lower,
+    displayName,
+    role: 'MEMBER',
+    provider: 'local',
+    passwordHash: hash,
+    passwordSalt: salt,
+    createdAt: now,
+    lastLoginAt: 0,
+  };
+  store.usersById[id] = newUser;
+  store.usernameToId[lower] = id;
+  ensureOfficialGroup(id);
+  persistStore();
+  res.status(201).json({
+    ok: true,
+    member: {
+      id: newUser.id,
+      username: newUser.username,
+      displayName: newUser.displayName,
+      role: newUser.role,
+      roleLabel: ROLE_LABELS[newUser.role],
+      createdAt: newUser.createdAt,
+      lastLoginAt: newUser.lastLoginAt,
+    },
+  });
+});
+
+// ================= AUTHENTICATED MEDIA RELAY (IMAGES / VIDEO / AUDIO / FILES) =================
+app.post('/api/media/upload', requireAuth, express.json({ limit: '36mb' }), (req: AuthedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const mediaId = `md_${Date.now().toString(36)}${crypto.randomBytes(8).toString('hex')}`;
+  const rawData = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
+  const b64 = rawData.includes(',') ? rawData.split(',')[1] : rawData;
+  if (!b64) {
+    res.status(400).json({ error: 'Data media kosong.' });
+    return;
+  }
+  const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim() : undefined;
+  const groupId = typeof body.groupId === 'string' ? body.groupId.trim() : undefined;
+  const myId = req.user!.id;
+
+  if (groupId) {
+    const grp = store.groups[groupId];
+    if (!grp || !grp.members.includes(myId)) {
+      res.status(403).json({ error: 'Anda bukan anggota grup ini.' });
+      return;
+    }
+    const sendCheck = canSendInGroup({ userId: myId, userRole: req.user!.role, group: grp });
+    if (!sendCheck.allowed) {
+      res.status(403).json({
+        error:
+          sendCheck.reason === 'official_only'
+            ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim media di XZ OFFICIAL.'
+            : sendCheck.reason === 'muted'
+              ? 'Anda sedang dibisukan sementara di grup ini.'
+              : 'Mode Owner & Admin saja (.OOA ALL).',
+      });
+      return;
+    }
+  } else if (recipientId && !store.usersById[recipientId]) {
+    res.status(404).json({ error: `ID ${recipientId} tidak ditemukan.` });
+    return;
+  }
+
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(b64, 'base64');
+  } catch {
+    res.status(400).json({ error: 'Format base64 media tidak valid.' });
+    return;
+  }
+  if (buf.length === 0 || buf.length > MAX_SERVER_MEDIA_RELAY_BYTES) {
+    res.status(413).json({ error: 'Ukuran berkas melebihi batas relay server 25 MB (tetap tersimpan lokal hingga 300 MB).' });
+    return;
+  }
+
+  if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
+  }
+  const targetPath = path.resolve(MEDIA_DIR, mediaId);
+  if (!targetPath.startsWith(MEDIA_DIR + path.sep)) {
+    res.status(400).json({ error: 'ID media tidak valid.' });
+    return;
+  }
+  const mime = verifySafeMediaMime(buf, sanitizeMediaMime(body.mime));
+  const name = cleanText(body.name, 120) || 'media';
+  fs.writeFileSync(targetPath, buf, { mode: 0o600 });
+  store.mediaMeta[mediaId] = {
+    mediaId,
+    ownerId: myId,
+    recipientId: groupId ? undefined : recipientId,
+    groupId,
+    mime,
+    name,
+    size: buf.length,
+    createdAt: Date.now(),
+  };
+  persistStore();
+  res.status(201).json({ ok: true, mediaId, mime, name, size: buf.length });
+});
+
+app.get('/api/media/:mediaId', requireAuth, (req: AuthedRequest, res) => {
+  const mediaId = String(req.params.mediaId || '').trim();
+  if (!MEDIA_ID_PATTERN.test(mediaId)) {
+    res.status(400).json({ error: 'ID media tidak valid.' });
+    return;
+  }
+  const meta = store.mediaMeta[mediaId];
+  if (!meta) {
+    res.status(404).json({ error: 'Berkas media tidak ditemukan atau telah kedaluwarsa.' });
+    return;
+  }
+  const myId = req.user!.id;
+  let allowed =
+    meta.ownerId === myId ||
+    meta.recipientId === myId ||
+    (meta.groupId ? Boolean(store.groups[meta.groupId]?.members.includes(myId)) : false);
+  if (!allowed) {
+    pruneExpiredStories();
+    const myBlocked = new Set(req.user!.blockedIds || []);
+    const matchedStory = (store.stories || []).find(
+      (s) => s.mediaId === mediaId || s.musicMediaId === mediaId
+    );
+    if (matchedStory && !myBlocked.has(matchedStory.authorId) && !isBlockedBy(matchedStory.authorId, myId)) {
+      allowed = true;
+    }
+  }
+  if (!allowed) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin mengakses berkas ini.' });
+    return;
+  }
+  const targetPath = path.resolve(MEDIA_DIR, mediaId);
+  if (!targetPath.startsWith(MEDIA_DIR + path.sep) || !fs.existsSync(targetPath)) {
+    res.status(404).json({ error: 'Berkas media tidak tersedia di server.' });
+    return;
+  }
+  const isInlineSafe = SAFE_INLINE_MIME_PREFIXES.some((p) => meta.mime.startsWith(p));
+  res.setHeader('Content-Type', meta.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  if (!isInlineSafe) {
+    res.setHeader('Content-Disposition', `attachment; filename="${meta.name.replace(/["\\\r\n]/g, '_')}"`);
+  }
+  res.sendFile(targetPath);
 });
 
 // Lightweight ephemeral typing indicator signal (6s TTL, zero AI quota deduction)
@@ -1321,10 +2115,114 @@ app.post('/api/messages/typing', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+// ================= ENCRYPTED WEBRTC P2P & GROUP CALL SIGNALING =================
+app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const callId = cleanText(body.callId, 64);
+  const kind = body.kind === 'video' ? 'video' : 'voice';
+  const signalType = String(body.signalType || '');
+  const groupId = typeof body.groupId === 'string' && body.groupId.trim().startsWith('grp_') ? body.groupId.trim() : '';
+
+  if (!callId || !['offer', 'answer', 'ice', 'ringing', 'reject', 'hangup'].includes(signalType)) {
+    res.status(400).json({ error: 'Sinyal panggilan tidak valid.' });
+    return;
+  }
+
+  const callSignal: CallSignalData = {
+    callId,
+    kind,
+    signalType: signalType as CallSignalData['signalType'],
+    ...(groupId ? { groupId } : {}),
+  };
+  if (typeof body.sdp === 'string' && body.sdp.length <= 24_000) {
+    callSignal.sdp = body.sdp;
+  }
+  if (body.candidate && typeof body.candidate === 'object') {
+    const c = body.candidate as Record<string, unknown>;
+    if (typeof c.candidate === 'string' && c.candidate.length <= 2048) {
+      callSignal.candidate = {
+        candidate: c.candidate,
+        sdpMid: typeof c.sdpMid === 'string' ? c.sdpMid.slice(0, 32) : null,
+        sdpMLineIndex: typeof c.sdpMLineIndex === 'number' && Number.isInteger(c.sdpMLineIndex) && c.sdpMLineIndex >= 0 ? c.sdpMLineIndex : null,
+      };
+    }
+  }
+
+  if (groupId) {
+    const grp = store.groups[groupId];
+    if (!grp) {
+      res.status(404).json({ error: 'Grup tidak ditemukan.' });
+      return;
+    }
+    if (!grp.members.includes(req.user!.id)) {
+      res.status(403).json({ error: 'Anda bukan anggota grup ini.' });
+      return;
+    }
+    const rawTarget = typeof body.targetId === 'string' ? body.targetId.trim() : '';
+    const recipients =
+      rawTarget && rawTarget !== groupId && rawTarget !== req.user!.id && grp.members.includes(rawTarget)
+        ? [rawTarget]
+        : grp.members.filter((mid) => mid !== req.user!.id && mid !== SYSTEM_BOT_ID);
+
+    const now = Date.now();
+    for (const rid of recipients) {
+      if (!store.usersById[rid] || isBlockedBy(rid, req.user!.id) || isUserBanned(store.usersById[rid])) continue;
+      if (!store.inboxes[rid]) store.inboxes[rid] = [];
+      store.inboxes[rid].push({
+        fromId: req.user!.id,
+        msgId: `call_${callId}_${now.toString(36)}_${rid}`,
+        p2pType: 'call_signal',
+        isGroup: true,
+        groupId,
+        groupName: grp.name,
+        callSignal,
+        at: now,
+      });
+      if (store.inboxes[rid].length > 200) {
+        store.inboxes[rid] = store.inboxes[rid].slice(-200);
+      }
+    }
+    persistStore();
+    res.json({ ok: true, groupId, recipients: recipients.length });
+    return;
+  }
+
+  const targetId = typeof body.targetId === 'string' ? body.targetId.trim() : '';
+  const check = validateContactSearchId(targetId, req.user!.id);
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  if (!store.usersById[check.targetId] || check.targetId === SYSTEM_BOT_ID) {
+    res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+    return;
+  }
+  if (isBlockedBy(check.targetId, req.user!.id)) {
+    res.status(403).json({ error: 'Panggilan tidak dapat terhubung karena Anda diblokir.' });
+    return;
+  }
+  if (!store.inboxes[check.targetId]) store.inboxes[check.targetId] = [];
+  store.inboxes[check.targetId].push({
+    fromId: req.user!.id,
+    msgId: `call_${callId}_${Date.now().toString(36)}`,
+    p2pType: 'call_signal',
+    callSignal,
+    at: Date.now(),
+  });
+  if (store.inboxes[check.targetId].length > 200) {
+    store.inboxes[check.targetId] = store.inboxes[check.targetId].slice(-200);
+  }
+  persistStore();
+  res.json({ ok: true });
+});
+
 // ================= GROUP & ANTI-KUDETA BOT APIS (100% SERVER-AUTHORITATIVE) =================
 app.get('/api/groups', requireAuth, (req: AuthedRequest, res) => {
   const myId = req.user!.id;
-  const groups = Object.values(store.groups).filter((g) => g.members.includes(myId));
+  ensureOfficialGroup(myId);
+  const groups = Object.values(store.groups)
+    .filter((g) => g.members.includes(myId))
+    .sort((a, b) => (a.isOfficial ? -1 : b.isOfficial ? 1 : (b.createdAt || 0) - (a.createdAt || 0)));
   res.json({ groups });
 });
 
@@ -1401,6 +2299,10 @@ app.post('/api/groups/:groupId/action', requireAuth, (req: AuthedRequest, res) =
   const isGroupAdmin = isGroupOwner || grp.admins.includes(myId);
 
   if (subAction === 'leave') {
+    if (grp.isOfficial || isOfficialGroupId(groupId)) {
+      res.status(403).json({ error: 'Anda tidak dapat keluar dari grup pengumuman resmi XZ OFFICIAL.' });
+      return;
+    }
     if (myId === grp.ownerId && grp.members.length > 1) {
       res.status(400).json({ error: 'Owner tidak dapat keluar selama masih ada anggota lain.' });
       return;
@@ -1544,7 +2446,7 @@ app.post('/api/groups/:groupId/action', requireAuth, (req: AuthedRequest, res) =
     botAnnouncement = `🔊 ID ${targetId} diizinkan mengirim pesan kembali oleh Bot.`;
   } else if (subAction === 'pin') {
     const msgId = cleanText(body.msgId, 48);
-    const text = cleanText(body.text, 240);
+    const text = cleanText(body.text, 1500);
     if (!msgId || !text) {
       res.status(400).json({ error: 'Pesan untuk disematkan tidak valid.' });
       return;
@@ -1584,8 +2486,8 @@ app.post('/api/groups/:groupId/action', requireAuth, (req: AuthedRequest, res) =
   });
 });
 
-// Server-authoritative Group Bot Command Runner (.MENU, .BRAT, .DARKTP, .HO, .AD)
-app.post('/api/groups/:groupId/bot-command', requireAuth, (req: AuthedRequest, res) => {
+// Server-authoritative Group Bot Command Runner (.MENU, .BRAT, .DARKTP, .HO, .AD, .ADM, .RADM, .OOA, .UOOA, .RGB GB)
+app.post('/api/groups/:groupId/bot-command', requireAuth, async (req: AuthedRequest, res) => {
   const groupId = String(req.params.groupId || '').trim();
   const grp = store.groups[groupId];
   if (!grp) {
@@ -1651,6 +2553,9 @@ app.post('/api/groups/:groupId/bot-command', requireAuth, (req: AuthedRequest, r
     });
     return;
   }
+
+  // Intentional 2-second thinking delay on all Group Guard Bot commands (including .RGB GB)
+  await sleepMs(2000);
 
   const now = Date.now();
   const botMsgId = `bot_${now.toString(36)}${crypto.randomBytes(3).toString('hex')}`;
@@ -1799,6 +2704,10 @@ app.post('/api/groups/:groupId/bot-command', requireAuth, (req: AuthedRequest, r
   }
 
   if (parsed.cmd === 'rgb') {
+    if (grp.isOfficial || isOfficialGroupId(groupId)) {
+      res.status(403).json({ error: 'Grup resmi XZ OFFICIAL tidak dapat dihapus.' });
+      return;
+    }
     if (!isGroupOwner) {
       res.status(403).json({
         error:
@@ -1826,6 +2735,28 @@ app.post('/api/groups/:groupId/bot-command', requireAuth, (req: AuthedRequest, r
     delete store.groups[groupId];
     persistStore();
     res.json({ ok: true, cmd: 'rgb', deletedGroupId: groupId, botMsgId });
+    return;
+  }
+
+  if (parsed.cmd === 'rac') {
+    const replyText =
+      lang === 'en'
+        ? `🧹 All messages in "${grp.name}" have been permanently cleared for everyone by ID ${myId}.`
+        : `🧹 Seluruh pesan di grup "${grp.name}" telah dihapus permanen untuk semua anggota oleh ID ${myId}.`;
+    broadcastToGroup(
+      grp,
+      {
+        fromId: SYSTEM_BOT_ID,
+        msgId: botMsgId,
+        p2pType: 'group_cleared',
+        kind: 'text',
+        text: replyText,
+        at: now,
+      },
+      myId
+    );
+    persistStore();
+    res.json({ ok: true, cmd: 'rac', clearedGroupId: groupId, botMsgId, replyText, group: grp });
     return;
   }
 
@@ -2194,9 +3125,11 @@ app.post('/api/groups/:groupId/send', requireAuth, (req: AuthedRequest, res) => 
     if (!sendCheck.allowed) {
       res.status(403).json({
         error:
-          sendCheck.reason === 'muted'
-            ? 'Anda sedang dibisukan sementara di grup ini oleh Owner/Admin.'
-            : 'Mode Owner & Admin saja (.OOA ALL). Anda tetap dapat melihat semua aktivitas grup.',
+          sendCheck.reason === 'official_only'
+            ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim pesan di XZ OFFICIAL.'
+            : sendCheck.reason === 'muted'
+              ? 'Anda sedang dibisukan sementara di grup ini oleh Owner/Admin.'
+              : 'Mode Owner & Admin saja (.OOA ALL). Anda tetap dapat melihat semua aktivitas grup.',
       });
       return;
     }
@@ -2215,6 +3148,14 @@ app.post('/api/groups/:groupId/send', requireAuth, (req: AuthedRequest, res) => 
     return;
   }
 
+  const rawMediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
+  const validMediaId = MEDIA_ID_PATTERN.test(rawMediaId) ? rawMediaId : undefined;
+  const mediaMeta = validMediaId ? store.mediaMeta[validMediaId] : undefined;
+  if (validMediaId && mediaMeta && mediaMeta.ownerId !== myId) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan media ini.' });
+    return;
+  }
+
   broadcastToGroup(grp, {
     fromId: myId,
     msgId,
@@ -2225,6 +3166,11 @@ app.post('/api/groups/:groupId/send', requireAuth, (req: AuthedRequest, res) => 
     lat: typeof body.lat === 'number' && Math.abs(body.lat) <= 90 ? body.lat : undefined,
     lon: typeof body.lon === 'number' && Math.abs(body.lon) <= 180 ? body.lon : undefined,
     cid: typeof body.cid === 'string' ? cleanText(body.cid, 8) : undefined,
+    mediaId: mediaMeta ? mediaMeta.mediaId : validMediaId,
+    mediaName: mediaMeta ? mediaMeta.name : typeof body.mediaName === 'string' ? cleanText(body.mediaName, 120) : undefined,
+    mediaMime: mediaMeta ? mediaMeta.mime : typeof body.mediaMime === 'string' ? sanitizeMediaMime(body.mediaMime) : undefined,
+    mediaSize: mediaMeta ? mediaMeta.size : typeof body.mediaSize === 'number' && body.mediaSize >= 0 ? Math.min(body.mediaSize, MAX_SERVER_MEDIA_RELAY_BYTES) : undefined,
+    stickerMeta: sanitizeStickerMeta(body.stickerMeta),
     poll:
       body.poll && typeof body.poll === 'object'
         ? {
@@ -2258,7 +3204,10 @@ app.get('/api/messages/sync', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const typingPeers = getActiveTypingSenders(myId);
-  const myGroups = Object.values(store.groups).filter((g) => g.members.includes(myId));
+  ensureOfficialGroup(myId);
+  const myGroups = Object.values(store.groups)
+    .filter((g) => g.members.includes(myId))
+    .sort((a, b) => (a.isOfficial ? -1 : b.isOfficial ? 1 : (b.createdAt || 0) - (a.createdAt || 0)));
   const groupTyping: Record<string, string[]> = {};
   for (const g of myGroups) {
     const active = getActiveTypingSenders(g.groupId).filter((id) => id !== myId);
@@ -2395,7 +3344,7 @@ Prinsip kualitas tinggi:
 5. Selalu jaga kerahasiaan data pengguna dan jangan pernah menampilkan API key atau rahasia server.`;
 
   const fallbackModels = Array.from(
-    new Set([model, 'gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])
+    new Set([model, 'gemini-3.5-flash-lite', 'gemini-helium', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])
   );
 
   let replyText = '';

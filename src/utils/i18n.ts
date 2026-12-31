@@ -212,6 +212,21 @@ export interface TranslationDict {
   e2eLockDescAi: string;
   e2eFingerprintLabel: string;
   maxFileToast: string;
+  settingsFrameSection: string;
+  settingsFrameHint: string;
+  settingsFrameSavedBadge: string;
+  settingsFrameLocked: string;
+  settingsWallpaperSection: string;
+  settingsWallpaperHint: string;
+  settingsWallpaperUpload: string;
+  settingsWallpaperReset: string;
+  settingsWallpaperDim: string;
+  callVoiceTitle: string;
+  callVideoTitle: string;
+  locTitle: string;
+  locOpenApp: string;
+  locOpenWeb: string;
+  pinViewFullHint: string;
 }
 
 export const I18N: Record<AppLang, TranslationDict> = {
@@ -260,7 +275,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     waSideBtn: 'Buka',
 
     quotaLabel: 'Kuota AI',
-    searchPlaceholder: 'Cari ID lain (1, 2, 3, 6/8 digit)',
+    searchPlaceholder: 'Cari ID pengguna (6 atau 8 digit)',
     searchAndConnect: (id) => `Cari & Hubungi ID ${id}`,
     filterAll: 'Semua',
     filterUnread: 'Belum dibaca',
@@ -321,7 +336,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     copiedId: (id) => `ID ${id} disalin!`,
     modalAddTitle: 'Cari ID Pengguna Lain',
     modalAddDesc:
-      'Demi privasi, Anda hanya dapat mencari ID pengguna lain (1, 2, 3, atau 6/8 digit angka). Email dan daftar pengguna tidak pernah ditampilkan.',
+      'Demi privasi, Anda hanya dapat mencari ID pengguna lain (6 atau 8 digit angka). Identitas internal, email, dan daftar pengguna tidak pernah ditampilkan.',
     modalAddPlaceholder: 'Masukkan ID lain…',
     searchBtn: 'Cari',
     startChatBtn: 'Mulai Chat',
@@ -346,7 +361,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
 
     groupCreateTitle: 'Buat Grup Baru',
     groupCreateDesc:
-      'Tambahkan anggota menggunakan ID Nomor (1, 2, 3, atau 6/8 digit). Bot Penjaga & Anti-Kudeta langsung aktif otomatis saat grup dibuat.',
+      'Tambahkan anggota menggunakan ID Nomor (6 atau 8 digit). Bot Penjaga & Anti-Kudeta langsung aktif otomatis saat grup dibuat.',
     groupNamePlaceholder: 'Nama grup (maks. 40 karakter)',
     groupAddMemberPlaceholder: 'Tambah ID anggota…',
     groupAddMemberBtn: 'Tambah',
@@ -380,7 +395,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     groupBotAllowAllOff: 'Admin Saja',
     groupBotAllowAllOwnerOnly: 'Hanya Owner yang dapat mengubah izin ini.',
     groupBotCommandsRef:
-      'Perintah Bot (ID 0, dukung ALL & tumpuk ID 3 ID 2): .MENU · .BRAT · .DARKTP · .HO · .AD · .ADM · .RADM · .RGB GB · .OOA · .UOOA',
+      'Perintah Bot (ID 0, dukung ALL & tumpuk ID 3 ID 2): .MENU · .BRAT · .DARKTP · .HO · .AD · .ADM · .RADM · .RGB GB · .OOA · .UOOA · .RAC',
     groupChatLockTitle: 'Mode Chat Khusus Owner & Admin (.OOA)',
     groupChatLockDesc:
       'Saat aktif, anggota biasa tidak bisa kirim pesan tetapi tetap berada di grup dan dapat melihat semua aktivitas.',
@@ -399,7 +414,24 @@ export const I18N: Record<AppLang, TranslationDict> = {
     e2eLockDescAi:
       'Riwayat obrolan Anda dengan XZURE AI disimpan terenkripsi AES-256-GCM khusus di brankas lokal perangkat Anda.',
     e2eFingerprintLabel: 'Kode Keamanan Ruang Chat',
-    maxFileToast: 'Ukuran berkas maksimal 50 MB.',
+    maxFileToast: 'Ukuran berkas maksimal 300 MB.',
+    settingsFrameSection: 'Bingkai Avatar & Border Profil HD',
+    settingsFrameHint:
+      'Royal Gold khusus Owner, Futuristic Elite Biru/Merah khusus Tangan Kanan & Kiri (tersimpan permanen walau ganti border). 10 border baru bebas dipakai semua member.',
+    settingsFrameSavedBadge: 'Tersimpan Permanen',
+    settingsFrameLocked: 'Terkunci',
+    settingsWallpaperSection: 'Latar Belakang Chat Kustom',
+    settingsWallpaperHint:
+      'Pilih gambar pribadi sebagai wallpaper ruang chat. Disimpan aman secara lokal terenkripsi di perangkat Anda.',
+    settingsWallpaperUpload: 'Pilih Gambar',
+    settingsWallpaperReset: 'Reset Default',
+    settingsWallpaperDim: 'Redup latar belakang',
+    callVoiceTitle: 'Panggilan Suara',
+    callVideoTitle: 'Panggilan Video',
+    locTitle: 'Lokasi',
+    locOpenApp: 'Buka di aplikasi',
+    locOpenWeb: 'Buka di web',
+    pinViewFullHint: 'Klik untuk lihat pesan penuh',
   },
   en: {
     heroPill: 'Encrypted messenger · Local AES-256 vault',
@@ -446,7 +478,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     waSideBtn: 'Open',
 
     quotaLabel: 'AI Quota',
-    searchPlaceholder: 'Find another ID (1, 2, 3, 6/8 digits)',
+    searchPlaceholder: 'Find user ID (6 or 8 digits)',
     searchAndConnect: (id) => `Find & Chat ID ${id}`,
     filterAll: 'All',
     filterUnread: 'Unread',
@@ -507,7 +539,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     copiedId: (id) => `ID ${id} copied!`,
     modalAddTitle: 'Connect Number ID',
     modalAddDesc:
-      'For privacy, you can only search other numeric IDs (1, 2, 3, or 6/8 digits). Emails and user lists are never exposed.',
+      'For privacy, you can only search other numeric IDs (6 or 8 digits). Internal IDs, emails, and user lists are never exposed.',
     modalAddPlaceholder: 'Enter another ID…',
     searchBtn: 'Search',
     startChatBtn: 'Start Chat',
@@ -532,7 +564,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
 
     groupCreateTitle: 'Create New Group',
     groupCreateDesc:
-      'Add members by numeric ID (1, 2, 3, or 6/8 digits). Guard & Anti-Coup Bot turns on automatically upon creation.',
+      'Add members by numeric ID (6 or 8 digits). Guard & Anti-Coup Bot turns on automatically upon creation.',
     groupNamePlaceholder: 'Group name (max 40 chars)',
     groupAddMemberPlaceholder: 'Add member ID…',
     groupAddMemberBtn: 'Add',
@@ -566,7 +598,7 @@ export const I18N: Record<AppLang, TranslationDict> = {
     groupBotAllowAllOff: 'Admin Only',
     groupBotAllowAllOwnerOnly: 'Only the group Owner can change this permission.',
     groupBotCommandsRef:
-      'Bot Commands (ID 0, supports ALL & stacked ID 3 ID 2): .MENU · .BRAT · .DARKTP · .HO · .AD · .ADM · .RADM · .RGB GB · .OOA · .UOOA',
+      'Bot Commands (ID 0, supports ALL & stacked ID 3 ID 2): .MENU · .BRAT · .DARKTP · .HO · .AD · .ADM · .RADM · .RGB GB · .OOA · .UOOA · .RAC',
     groupChatLockTitle: 'Owner & Admin Only Chat (.OOA)',
     groupChatLockDesc:
       'When locked, regular members cannot send messages but stay in the group and can still view all activity.',
@@ -585,6 +617,23 @@ export const I18N: Record<AppLang, TranslationDict> = {
     e2eLockDescAi:
       'Your XZURE AI conversation is stored encrypted with AES-256-GCM solely in this device’s local vault.',
     e2eFingerprintLabel: 'Chat Security Code',
-    maxFileToast: 'Maximum file size is 50 MB.',
+    maxFileToast: 'Maximum file size is 300 MB.',
+    settingsFrameSection: 'HD Avatar Borders & Profile Frames',
+    settingsFrameHint:
+      'Royal Gold is exclusive to Owner, Futuristic Elite Blue/Red to Right & Left Hand (permanently unlocked even when switching). 10 new crownless borders are open for everyone.',
+    settingsFrameSavedBadge: 'Permanently Saved',
+    settingsFrameLocked: 'Locked',
+    settingsWallpaperSection: 'Custom Chat Wallpaper',
+    settingsWallpaperHint:
+      'Pick any personal image as your chat background. Stored privately and encrypted locally on this device.',
+    settingsWallpaperUpload: 'Choose Image',
+    settingsWallpaperReset: 'Reset Default',
+    settingsWallpaperDim: 'Background dim',
+    callVoiceTitle: 'Voice Call',
+    callVideoTitle: 'Video Call',
+    locTitle: 'Location',
+    locOpenApp: 'Open in app',
+    locOpenWeb: 'Open on web',
+    pinViewFullHint: 'Tap to read full message',
   },
 };

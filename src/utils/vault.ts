@@ -6,11 +6,12 @@ interface EncryptedPayload {
 }
 
 const keyCache = new Map<string, CryptoKey>();
+const legacyKeyCache = new Map<string, CryptoKey>();
 const dbCache = new Map<string, Promise<IDBDatabase>>();
 
-async function getCryptoKey(userId: string): Promise<CryptoKey | null> {
+async function getLegacyCryptoKey(userId: string): Promise<CryptoKey | null> {
   if (typeof crypto === 'undefined' || !crypto.subtle) return null;
-  if (keyCache.has(userId)) return keyCache.get(userId)!;
+  if (legacyKeyCache.has(userId)) return legacyKeyCache.get(userId)!;
   const enc = new TextEncoder();
   const base = await crypto.subtle.importKey(
     'raw',
@@ -31,8 +32,43 @@ async function getCryptoKey(userId: string): Promise<CryptoKey | null> {
     false,
     ['encrypt', 'decrypt']
   );
-  keyCache.set(userId, derived);
+  legacyKeyCache.set(userId, derived);
   return derived;
+}
+
+async function getCryptoKey(userId: string): Promise<CryptoKey | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  if (keyCache.has(userId)) return keyCache.get(userId)!;
+  try {
+    const db = await openVault(userId);
+    if (db.objectStoreNames.contains('keys')) {
+      const existing = await new Promise<{ id: string; key: CryptoKey } | undefined>((res) => {
+        const r = db.transaction('keys', 'readonly').objectStore('keys').get('vault_v2');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => res(undefined);
+      });
+      if (existing?.key) {
+        keyCache.set(userId, existing.key);
+        return existing.key;
+      }
+      const generated = await crypto.subtle.generateKey(
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+      await new Promise<void>((res) => {
+        const tx = db.transaction('keys', 'readwrite');
+        tx.objectStore('keys').put({ id: 'vault_v2', key: generated, createdAt: Date.now() });
+        tx.oncomplete = () => res();
+        tx.onerror = () => res();
+      });
+      keyCache.set(userId, generated);
+      return generated;
+    }
+  } catch {
+    // Fallback to legacy key if IndexedDB CryptoKey cloning is unavailable
+  }
+  return getLegacyCryptoKey(userId);
 }
 
 async function encryptJson(userId: string, obj: unknown): Promise<EncryptedPayload | string> {
@@ -49,10 +85,23 @@ async function decryptJson<T>(userId: string, payload: EncryptedPayload | string
   try {
     if (typeof payload === 'string') return JSON.parse(payload) as T;
     const key = await getCryptoKey(userId);
-    if (!key) return null;
+    if (key) {
+      try {
+        const buf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: new Uint8Array(payload.iv) },
+          key,
+          new Uint8Array(payload.data)
+        );
+        return JSON.parse(new TextDecoder().decode(buf)) as T;
+      } catch {
+        // Attempt read-only legacy decryption for records created before key upgrade
+      }
+    }
+    const legacy = await getLegacyCryptoKey(userId);
+    if (!legacy) return null;
     const buf = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: new Uint8Array(payload.iv) },
-      key,
+      legacy,
       new Uint8Array(payload.data)
     );
     return JSON.parse(new TextDecoder().decode(buf)) as T;
@@ -64,7 +113,7 @@ async function decryptJson<T>(userId: string, payload: EncryptedPayload | string
 function openVault(userId: string): Promise<IDBDatabase> {
   if (dbCache.has(userId)) return dbCache.get(userId)!;
   const p = new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(`XZCHAT_VAULT_${userId}`, 1);
+    const req = indexedDB.open(`XZCHAT_VAULT_${userId}`, 2);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('threads')) {
@@ -78,6 +127,9 @@ function openVault(userId: string): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('prefs')) {
         db.createObjectStore('prefs', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('keys')) {
+        db.createObjectStore('keys', { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);

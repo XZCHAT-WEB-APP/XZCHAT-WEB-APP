@@ -1,0 +1,835 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Mic,
+  MicOff,
+  Phone,
+  PhoneOff,
+  RefreshCw,
+  ShieldCheck,
+  Users,
+  Video,
+  VideoOff,
+} from 'lucide-react';
+import { AvatarFrame } from './AvatarFrame';
+import type { AvatarFrameId, CallSignalData } from '../types/xzchat';
+
+export interface ActiveCallSession {
+  callId: string;
+  peerId: string; // For 1:1 = target user ID; for group = groupId
+  peerName: string;
+  peerAvatarFrame?: AvatarFrameId;
+  kind: 'voice' | 'video';
+  direction: 'outgoing' | 'incoming';
+  remoteOfferSdp?: string;
+  isGroup?: boolean;
+  groupId?: string;
+  memberIds?: string[];
+  memberNames?: Record<string, string>;
+  fromId?: string; // Initial caller ID when incoming group call
+}
+
+interface CallOverlayProps {
+  call: ActiveCallSession | null;
+  currentUserId: string;
+  currentUserName: string;
+  currentUserFrame?: AvatarFrameId;
+  incomingSignal: { fromId: string; signal: CallSignalData } | null;
+  onSignalConsumed: () => void;
+  onSendSignal: (payload: {
+    targetId: string;
+    groupId?: string;
+    callId: string;
+    kind: 'voice' | 'video';
+    signalType: CallSignalData['signalType'];
+    sdp?: string;
+    candidate?: CallSignalData['candidate'];
+  }) => Promise<void>;
+  onEnd: (statusNote?: string) => void;
+  lang: 'id' | 'en';
+}
+
+const ICE_SERVERS: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+interface RemoteVideoTileProps {
+  stream?: MediaStream;
+  name: string;
+  frame?: AvatarFrameId;
+  subtitle?: string;
+  showVideo: boolean;
+}
+
+const RemoteVideoTile: React.FC<RemoteVideoTileProps> = ({
+  stream,
+  name,
+  frame,
+  subtitle,
+  showVideo,
+}) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [hasLiveVideo, setHasLiveVideo] = useState(false);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.srcObject = stream || null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = stream || null;
+    }
+    const vidTracks = stream ? stream.getVideoTracks().filter((t) => t.readyState === 'live') : [];
+    setHasLiveVideo(showVideo && vidTracks.length > 0);
+  }, [stream, showVideo]);
+
+  return (
+    <div className="relative w-full h-full min-h-[200px] rounded-[24px] overflow-hidden bg-gradient-to-br from-[#06382c] via-[#042420] to-[#082f49] border border-white/20 shadow-2xl flex items-center justify-center">
+      <audio ref={audioRef} autoPlay playsInline />
+      {showVideo && (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+            hasLiveVideo ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
+
+      {!hasLiveVideo && (
+        <div className="relative z-10 flex flex-col items-center gap-5 p-6 text-center">
+          <div className="relative flex items-center justify-center p-4">
+            <div className="absolute inset-0 rounded-full bg-emerald-400/15 animate-ping" />
+            <AvatarFrame frameId={frame} size={92}>
+              <div className="w-[92px] h-[92px] rounded-full bg-gradient-to-br from-[#0a8a62] to-[#0284c7] flex items-center justify-center text-3xl font-extrabold text-white shadow-xl border-2 border-white/35">
+                {(name[0] || '?').toUpperCase()}
+              </div>
+            </AvatarFrame>
+          </div>
+          <div>
+            <div className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">{name}</div>
+            {subtitle && (
+              <div className="text-xs sm:text-sm text-emerald-100/85 font-semibold mt-1">{subtitle}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="pointer-events-none absolute left-3 bottom-3 z-20 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white text-[12px] font-bold">
+        <span className={`w-2 h-2 rounded-full ${stream ? 'bg-emerald-400' : 'bg-amber-300 animate-pulse'}`} />
+        <span className="truncate max-w-[160px]">{name}</span>
+      </div>
+    </div>
+  );
+};
+
+export const CallOverlay: React.FC<CallOverlayProps> = ({
+  call,
+  currentUserId,
+  currentUserName,
+  currentUserFrame,
+  incomingSignal,
+  onSignalConsumed,
+  onSendSignal,
+  onEnd,
+  lang,
+}) => {
+  const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingIceMapRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const mountedCallIdRef = useRef<string | null>(null);
+
+  const [status, setStatus] = useState<'ringing' | 'calling' | 'connecting' | 'connected'>('calling');
+  const [elapsed, setElapsed] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [camOff, setCamOff] = useState(false);
+  const [facing, setFacing] = useState<'user' | 'environment'>('user');
+  const [mediaError, setMediaError] = useState('');
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [localReady, setLocalReady] = useState(false);
+
+  const cleanupAll = () => {
+    pcsRef.current.forEach((pc) => {
+      try {
+        pc.close();
+      } catch {
+        // ignore
+      }
+    });
+    pcsRef.current.clear();
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      localStreamRef.current = null;
+    }
+    pendingIceMapRef.current.clear();
+    setRemoteStreams({});
+    setLocalReady(false);
+  };
+
+  const ensureLocalMedia = async (kind: 'voice' | 'video', facingMode: 'user' | 'environment') => {
+    if (localStreamRef.current) return localStreamRef.current;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: kind === 'video' ? { facingMode } : false,
+      });
+      localStreamRef.current = stream;
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
+      setLocalReady(true);
+      setMediaError('');
+      return stream;
+    } catch {
+      setMediaError(
+        lang === 'en'
+          ? 'Could not access microphone/camera. Please allow device permissions.'
+          : 'Tidak dapat mengakses mikrofon/kamera. Izinkan akses perangkat di browser Anda.'
+      );
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+  }, [localReady, call?.kind, status]);
+
+  const createPeerConnection = (
+    activeCall: ActiveCallSession,
+    remotePeerId: string,
+    stream: MediaStream
+  ) => {
+    const existing = pcsRef.current.get(remotePeerId);
+    if (existing) {
+      try {
+        existing.close();
+      } catch {
+        // ignore
+      }
+    }
+    const pc = new RTCPeerConnection(ICE_SERVERS);
+    pcsRef.current.set(remotePeerId, pc);
+
+    stream.getTracks().forEach((track) => {
+      pc.addTrack(track, stream);
+    });
+
+    pc.onicecandidate = (evt) => {
+      if (evt.candidate) {
+        void onSendSignal({
+          targetId: remotePeerId,
+          ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
+          callId: activeCall.callId,
+          kind: activeCall.kind,
+          signalType: 'ice',
+          candidate: {
+            candidate: evt.candidate.candidate,
+            sdpMid: evt.candidate.sdpMid,
+            sdpMLineIndex: evt.candidate.sdpMLineIndex,
+          },
+        });
+      }
+    };
+
+    pc.ontrack = (evt) => {
+      const [remoteStream] = evt.streams;
+      if (!remoteStream) return;
+      setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: remoteStream }));
+      setStatus('connected');
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        setStatus('connected');
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        pcsRef.current.delete(remotePeerId);
+        setRemoteStreams((prev) => {
+          const next = { ...prev };
+          delete next[remotePeerId];
+          return next;
+        });
+        if (!activeCall.isGroup) {
+          cleanupAll();
+          onEnd(lang === 'en' ? 'Call ended.' : 'Panggilan berakhir.');
+        }
+      }
+    };
+
+    return pc;
+  };
+
+  useEffect(() => {
+    if (!call) {
+      mountedCallIdRef.current = null;
+      cleanupAll();
+      setElapsed(0);
+      setMuted(false);
+      setCamOff(false);
+      setMediaError('');
+      return;
+    }
+    if (mountedCallIdRef.current === call.callId) return;
+    mountedCallIdRef.current = call.callId;
+    setElapsed(0);
+
+    if (call.direction === 'incoming') {
+      setStatus('ringing');
+      return;
+    }
+
+    setStatus('calling');
+    void (async () => {
+      const stream = await ensureLocalMedia(call.kind, facing);
+      if (!stream) return;
+
+      const targets = call.isGroup
+        ? (call.memberIds || []).filter((id) => id !== currentUserId && id !== '0')
+        : [call.peerId];
+
+      if (targets.length === 0) {
+        setMediaError(
+          lang === 'en' ? 'No other members available in this group.' : 'Belum ada anggota lain di grup ini.'
+        );
+        return;
+      }
+
+      for (const tid of targets) {
+        try {
+          const pc = createPeerConnection(call, tid, stream);
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await onSendSignal({
+            targetId: tid,
+            ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+            callId: call.callId,
+            kind: call.kind,
+            signalType: 'offer',
+            sdp: offer.sdp,
+          });
+        } catch {
+          // continue ringing remaining members
+        }
+      }
+    })();
+
+    return () => {
+      cleanupAll();
+    };
+  }, [call?.callId]);
+
+  // Handle remote WebRTC signaling updates (both 1:1 & group mesh)
+  useEffect(() => {
+    if (!call || !incomingSignal) return;
+    const { fromId, signal } = incomingSignal;
+    if (signal.callId !== call.callId) return;
+    if (!call.isGroup && fromId !== call.peerId) return;
+
+    void (async () => {
+      try {
+        if (signal.signalType === 'reject' || signal.signalType === 'hangup') {
+          if (call.isGroup) {
+            const pc = pcsRef.current.get(fromId);
+            if (pc) {
+              try {
+                pc.close();
+              } catch {
+                // ignore
+              }
+              pcsRef.current.delete(fromId);
+            }
+            setRemoteStreams((prev) => {
+              const next = { ...prev };
+              delete next[fromId];
+              return next;
+            });
+            return;
+          }
+          cleanupAll();
+          onEnd(
+            signal.signalType === 'reject'
+              ? lang === 'en'
+                ? 'Call declined.'
+                : 'Panggilan ditolak.'
+              : lang === 'en'
+                ? 'Call ended.'
+                : 'Panggilan selesai.'
+          );
+          return;
+        }
+
+        if (signal.signalType === 'offer' && signal.sdp && status !== 'ringing') {
+          const stream = await ensureLocalMedia(call.kind, facing);
+          if (!stream) return;
+          const pc = createPeerConnection(call, fromId, stream);
+          await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+          const buffered = pendingIceMapRef.current.get(fromId) || [];
+          for (const ice of buffered) {
+            await pc.addIceCandidate(ice).catch(() => {});
+          }
+          pendingIceMapRef.current.delete(fromId);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await onSendSignal({
+            targetId: fromId,
+            ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+            callId: call.callId,
+            kind: call.kind,
+            signalType: 'answer',
+            sdp: answer.sdp,
+          });
+          return;
+        }
+
+        const pc = pcsRef.current.get(fromId);
+        if (signal.signalType === 'answer' && pc && signal.sdp) {
+          await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+          setStatus('connecting');
+          const buffered = pendingIceMapRef.current.get(fromId) || [];
+          for (const ice of buffered) {
+            await pc.addIceCandidate(ice).catch(() => {});
+          }
+          pendingIceMapRef.current.delete(fromId);
+        } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
+          const init: RTCIceCandidateInit = {
+            candidate: signal.candidate.candidate,
+            sdpMid: signal.candidate.sdpMid ?? undefined,
+            sdpMLineIndex: signal.candidate.sdpMLineIndex ?? undefined,
+          };
+          if (pc && pc.remoteDescription) {
+            await pc.addIceCandidate(init).catch(() => {});
+          } else {
+            const list = pendingIceMapRef.current.get(fromId) || [];
+            list.push(init);
+            pendingIceMapRef.current.set(fromId, list);
+          }
+        }
+      } finally {
+        onSignalConsumed();
+      }
+    })();
+  }, [incomingSignal, call, status]);
+
+  // Call timer
+  useEffect(() => {
+    if (status !== 'connected') return;
+    const id = window.setInterval(() => setElapsed((prev) => prev + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [status]);
+
+  if (!call) return null;
+
+  const acceptIncoming = async () => {
+    if (!call.remoteOfferSdp) return;
+    setStatus('connecting');
+    const stream = await ensureLocalMedia(call.kind, facing);
+    if (!stream) return;
+    const remoteTarget = call.isGroup ? call.fromId || call.peerId : call.peerId;
+    const pc = createPeerConnection(call, remoteTarget, stream);
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: call.remoteOfferSdp });
+      const buffered = pendingIceMapRef.current.get(remoteTarget) || [];
+      for (const ice of buffered) {
+        await pc.addIceCandidate(ice).catch(() => {});
+      }
+      pendingIceMapRef.current.delete(remoteTarget);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await onSendSignal({
+        targetId: remoteTarget,
+        ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+        callId: call.callId,
+        kind: call.kind,
+        signalType: 'answer',
+        sdp: answer.sdp,
+      });
+    } catch {
+      setMediaError(lang === 'en' ? 'Failed to accept call.' : 'Gagal menerima panggilan.');
+    }
+  };
+
+  const hangupOrReject = () => {
+    const sigType = status === 'ringing' ? 'reject' : 'hangup';
+    if (call.isGroup) {
+      const targets = new Set<string>([
+        ...(call.memberIds || []).filter((id) => id !== currentUserId && id !== '0'),
+        ...Array.from(pcsRef.current.keys()),
+      ]);
+      if (call.fromId && call.fromId !== currentUserId) targets.add(call.fromId);
+      targets.forEach((tid) => {
+        void onSendSignal({
+          targetId: tid,
+          ...(call.groupId ? { groupId: call.groupId } : {}),
+          callId: call.callId,
+          kind: call.kind,
+          signalType: sigType,
+        });
+      });
+    } else {
+      void onSendSignal({
+        targetId: call.peerId,
+        callId: call.callId,
+        kind: call.kind,
+        signalType: sigType,
+      });
+    }
+    cleanupAll();
+    onEnd(
+      sigType === 'reject'
+        ? lang === 'en'
+          ? 'Call declined.'
+          : 'Panggilan ditolak.'
+        : lang === 'en'
+          ? 'Call ended.'
+          : 'Panggilan selesai.'
+    );
+  };
+
+  const toggleMute = () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+    const next = !muted;
+    stream.getAudioTracks().forEach((t) => {
+      t.enabled = !next;
+    });
+    setMuted(next);
+  };
+
+  const toggleCam = () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+    const next = !camOff;
+    stream.getVideoTracks().forEach((t) => {
+      t.enabled = !next;
+    });
+    setCamOff(next);
+  };
+
+  const flipCamera = async () => {
+    const nextFacing = facing === 'user' ? 'environment' : 'user';
+    setFacing(nextFacing);
+    const oldStream = localStreamRef.current;
+    if (!oldStream || call.kind !== 'video') return;
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing },
+        audio: false,
+      });
+      const newTrack = nextStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      for (const pc of pcsRef.current.values()) {
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) await sender.replaceTrack(newTrack).catch(() => {});
+      }
+      oldStream.getVideoTracks().forEach((t) => {
+        t.stop();
+        oldStream.removeTrack(t);
+      });
+      oldStream.addTrack(newTrack);
+      if (localVideoRef.current) localVideoRef.current.srcObject = oldStream;
+    } catch {
+      // ignore if single-camera desktop
+    }
+  };
+
+  const statusText =
+    status === 'ringing'
+      ? lang === 'en'
+        ? call.isGroup
+          ? `Incoming group ${call.kind} call…`
+          : call.kind === 'video'
+            ? 'Incoming video call…'
+            : 'Incoming voice call…'
+        : call.isGroup
+          ? `Panggilan ${call.kind === 'video' ? 'video' : 'suara'} grup masuk…`
+          : call.kind === 'video'
+            ? 'Panggilan video masuk…'
+            : 'Panggilan suara masuk…'
+      : status === 'calling'
+        ? lang === 'en'
+          ? 'Calling…'
+          : 'Memanggil…'
+        : status === 'connecting'
+          ? lang === 'en'
+            ? 'Connecting encrypted stream…'
+            : 'Menyambungkan saluran terenkripsi…'
+          : formatDuration(elapsed);
+
+  const remoteEntries = Object.entries(remoteStreams);
+  const groupMemberTargets = call.isGroup
+    ? Array.from(
+        new Set([
+          ...Object.keys(remoteStreams),
+          ...(call.memberIds || []).filter((id) => id !== currentUserId && id !== '0').slice(0, 5),
+        ])
+      )
+    : [];
+  const totalVideoTiles = call.isGroup ? 1 + Math.max(1, groupMemberTargets.length) : 2;
+  const gridColsClass =
+    totalVideoTiles <= 2
+      ? 'grid-cols-1 md:grid-cols-2'
+      : totalVideoTiles <= 4
+        ? 'grid-cols-1 sm:grid-cols-2'
+        : 'grid-cols-2 lg:grid-cols-3';
+
+  return (
+    <div
+      className="fixed inset-0 z-[120] bg-[#041d17]/97 backdrop-blur-xl flex flex-col justify-between p-4 sm:p-6 gap-4 text-white select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={call.kind === 'video' ? 'Video Call' : 'Voice Call'}
+    >
+      {/* Top Bar: P2P Badge + Group/Call Title + Live Timer */}
+      <div className="relative z-30 flex flex-col items-center gap-2 pt-1 shrink-0">
+        <div className="inline-flex items-center gap-2 text-[11px] font-bold tracking-wider uppercase px-3.5 py-1.5 rounded-full bg-[#062a24]/90 backdrop-blur-md border border-emerald-300/35 text-emerald-100 shadow-lg">
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-300" />
+          <span>{lang === 'en' ? 'P2P Encrypted (DTLS-SRTP)' : 'Terenkripsi P2P (DTLS-SRTP)'}</span>
+        </div>
+        <div className="flex items-center gap-2 text-center">
+          {call.isGroup && <Users className="w-4 h-4 text-cyan-300" />}
+          <span className="text-[15px] sm:text-[17px] font-extrabold text-white">{call.peerName}</span>
+          <span className="text-[12.5px] font-semibold text-emerald-200/85">· {statusText}</span>
+        </div>
+        {mediaError && (
+          <div className="mt-1 max-w-md text-xs bg-rose-500/25 border border-rose-300/40 text-rose-100 px-3.5 py-2 rounded-xl text-center">
+            {mediaError}
+          </div>
+        )}
+      </div>
+
+      {/* Center Stage: BALANCED Video Grid OR Balanced Voice Participant Grid */}
+      {call.kind === 'video' ? (
+        <div className={`relative z-20 flex-1 min-h-0 w-full max-w-[1280px] mx-auto grid gap-3 sm:gap-4 ${gridColsClass}`}>
+          {/* Local Camera Tile — Equal 50/50 size with peer */}
+          <div className="relative w-full h-full min-h-[200px] rounded-[24px] overflow-hidden bg-gradient-to-br from-[#06382c] to-[#082f49] border border-emerald-300/30 shadow-2xl flex items-center justify-center">
+            <video
+              ref={localVideoRef}
+              autoPlay
+              muted
+              playsInline
+              className={`absolute inset-0 w-full h-full object-cover scale-x-[-1] transition-opacity duration-200 ${
+                !camOff && localReady ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+            {(camOff || !localReady) && (
+              <div className="relative z-10 flex flex-col items-center gap-4 p-6 text-center">
+                <AvatarFrame frameId={currentUserFrame} size={86}>
+                  <div className="w-[86px] h-[86px] rounded-full bg-gradient-to-br from-[#059669] to-[#0284c7] flex items-center justify-center text-3xl font-extrabold text-white border-2 border-white/40">
+                    {(currentUserName[0] || '?').toUpperCase()}
+                  </div>
+                </AvatarFrame>
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/80">
+                  {camOff ? <VideoOff className="w-4 h-4" /> : null}
+                  <span>
+                    {camOff
+                      ? lang === 'en'
+                        ? 'Camera off'
+                        : 'Kamera dimatikan'
+                      : status === 'ringing'
+                        ? lang === 'en'
+                          ? 'Answer to start camera'
+                          : 'Angkat untuk menyalakan kamera'
+                        : lang === 'en'
+                          ? 'Opening camera…'
+                          : 'Membuka kamera…'}
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="pointer-events-none absolute left-3 bottom-3 z-20 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white text-[12px] font-bold">
+              <span className="w-2 h-2 rounded-full bg-cyan-300" />
+              <span>{lang === 'en' ? `${currentUserName} (You)` : `${currentUserName} (Anda)`}</span>
+            </div>
+          </div>
+
+          {/* Remote Peer Tile(s) — Equal 50/50 size */}
+          {call.isGroup ? (
+            groupMemberTargets.length > 0 ? (
+              groupMemberTargets.map((mid) => (
+                <RemoteVideoTile
+                  key={mid}
+                  stream={remoteStreams[mid]}
+                  name={call.memberNames?.[mid] || `ID ${mid}`}
+                  subtitle={remoteStreams[mid] ? undefined : statusText}
+                  showVideo
+                />
+              ))
+            ) : (
+              <RemoteVideoTile
+                name={call.peerName}
+                subtitle={statusText}
+                showVideo={false}
+              />
+            )
+          ) : (
+            <RemoteVideoTile
+              stream={remoteEntries[0]?.[1]}
+              name={call.peerName}
+              frame={call.peerAvatarFrame}
+              subtitle={statusText}
+              showVideo
+            />
+          )}
+        </div>
+      ) : (
+        /* Voice Call Stage (Balanced for both 1:1 & Group) */
+        <div className="relative z-20 flex-1 min-h-0 w-full max-w-[960px] mx-auto flex items-center justify-center">
+          {remoteEntries.map(([rid, stream]) => (
+            <audio
+              key={rid}
+              autoPlay
+              playsInline
+              ref={(el) => {
+                if (el && el.srcObject !== stream) el.srcObject = stream;
+              }}
+            />
+          ))}
+          {call.isGroup ? (
+            <div className="w-full grid grid-cols-2 sm:grid-cols-3 gap-4 sm:gap-6">
+              <div className="rounded-[24px] bg-white/8 border border-emerald-300/25 p-5 flex flex-col items-center gap-4">
+                <AvatarFrame frameId={currentUserFrame} size={74}>
+                  <div className="w-[74px] h-[74px] rounded-full bg-gradient-to-br from-[#059669] to-[#0284c7] flex items-center justify-center text-2xl font-extrabold text-white border-2 border-white/35">
+                    {(currentUserName[0] || '?').toUpperCase()}
+                  </div>
+                </AvatarFrame>
+                <div className="text-center">
+                  <div className="text-sm font-extrabold truncate max-w-[140px]">
+                    {lang === 'en' ? 'You' : 'Anda'}
+                  </div>
+                  <div className="text-[11px] text-emerald-200/80">{muted ? 'Mute' : 'Aktif'}</div>
+                </div>
+              </div>
+              {groupMemberTargets.map((mid) => {
+                const connected = Boolean(remoteStreams[mid]);
+                return (
+                  <div
+                    key={mid}
+                    className={`rounded-[24px] border p-5 flex flex-col items-center gap-4 ${
+                      connected ? 'bg-emerald-500/15 border-emerald-300/45' : 'bg-white/6 border-white/15'
+                    }`}
+                  >
+                    <div className="relative p-2">
+                      {!connected && <div className="absolute inset-0 rounded-full bg-emerald-400/15 animate-ping" />}
+                      <div className="w-[74px] h-[74px] rounded-full bg-gradient-to-br from-[#0284c7] to-[#059669] flex items-center justify-center text-2xl font-extrabold text-white border-2 border-white/30">
+                        {((call.memberNames?.[mid] || mid)[0] || '?').toUpperCase()}
+                      </div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-sm font-extrabold truncate max-w-[140px]">
+                        {call.memberNames?.[mid] || `ID ${mid}`}
+                      </div>
+                      <div className="text-[11px] text-emerald-200/80">
+                        {connected ? (lang === 'en' ? 'Connected' : 'Terhubung') : statusText}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-10 py-6">
+              <div className="relative flex items-center justify-center p-6">
+                {status !== 'connected' && (
+                  <div className="absolute inset-0 rounded-full bg-emerald-400/18 animate-ping" />
+                )}
+                <AvatarFrame frameId={call.peerAvatarFrame} size={112}>
+                  <div className="w-[112px] h-[112px] rounded-full bg-gradient-to-br from-[#0a8a62] to-[#0284c7] flex items-center justify-center text-4xl font-extrabold text-white shadow-xl border-2 border-white/35">
+                    {(call.peerName[0] || '?').toUpperCase()}
+                  </div>
+                </AvatarFrame>
+              </div>
+              <div className="text-center pt-1">
+                <div className="text-2xl sm:text-3xl font-extrabold tracking-tight">{call.peerName}</div>
+                <div className="text-sm text-emerald-100/85 font-semibold mt-1.5">{statusText}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Bottom Controls Dock */}
+      <div className="relative z-30 flex items-center justify-center gap-3.5 sm:gap-4 pb-2 shrink-0">
+        {status === 'ringing' ? (
+          <>
+            <button
+              type="button"
+              onClick={hangupOrReject}
+              aria-label={lang === 'en' ? 'Decline call' : 'Tolak panggilan'}
+              className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 flex items-center justify-center shadow-xl transition cursor-pointer"
+            >
+              <PhoneOff className="w-7 h-7" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void acceptIncoming()}
+              aria-label={lang === 'en' ? 'Accept call' : 'Angkat panggilan'}
+              className="w-16 h-16 rounded-full bg-emerald-500 hover:bg-emerald-400 flex items-center justify-center shadow-xl transition cursor-pointer"
+            >
+              {call.kind === 'video' ? <Video className="w-7 h-7" /> : <Phone className="w-7 h-7" />}
+            </button>
+          </>
+        ) : (
+          <div className="inline-flex items-center gap-3 sm:gap-4 px-5 py-3 rounded-full bg-black/45 backdrop-blur-xl border border-white/15 shadow-2xl">
+            <button
+              type="button"
+              onClick={toggleMute}
+              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer ${
+                muted ? 'bg-white text-slate-900 border-white' : 'bg-white/15 hover:bg-white/25 text-white border-white/25'
+              }`}
+            >
+              {muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+            </button>
+            {call.kind === 'video' && (
+              <>
+                <button
+                  type="button"
+                  onClick={toggleCam}
+                  aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
+                  className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer ${
+                    camOff ? 'bg-white text-slate-900 border-white' : 'bg-white/15 hover:bg-white/25 text-white border-white/25'
+                  }`}
+                >
+                  {camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void flipCamera()}
+                  aria-label="Flip camera"
+                  className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-white/15 hover:bg-white/25 text-white border border-white/25 flex items-center justify-center transition cursor-pointer"
+                >
+                  <RefreshCw className="w-5 h-5" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={hangupOrReject}
+              aria-label={lang === 'en' ? 'End call' : 'Akhiri panggilan'}
+              className="w-14 h-14 sm:w-15 sm:h-15 rounded-full bg-rose-600 hover:bg-rose-500 flex items-center justify-center shadow-xl transition cursor-pointer"
+            >
+              <PhoneOff className="w-6 h-6" />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

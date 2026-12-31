@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, Download, FileText, MapPin, MoreVertical } from 'lucide-react';
+import { Bot, Check, CheckCheck, Download, FileText, MapPin, MoreVertical } from 'lucide-react';
 import type { ChatMessage } from '../types/xzchat';
 import {
   SYSTEM_BOT_ID,
@@ -9,7 +9,8 @@ import {
   inferMime,
   isSafeHttpUrl,
 } from '../utils/chatLogic';
-import { loadMediaBlob } from '../utils/vault';
+import { fetchMediaBlob } from '../utils/api';
+import { loadMediaBlob, saveMediaBlob } from '../utils/vault';
 import { RoleInlineLabel } from './BrandMark';
 import { StickerPlayer } from './StickerPlayer';
 
@@ -26,9 +27,11 @@ interface MessageBubbleProps {
   onSaveStickerFav: (message: ChatMessage) => void;
   onOpenContactId: (cid: string) => void;
   onVotePoll: (message: ChatMessage, optionIndex: number) => void;
+  onOpenPinnedMsg?: (text: string, message: ChatMessage) => void;
+  locLabels?: { title: string; openApp: string; openWeb: string; pinHint: string };
 }
 
-function renderBoldText(text: string) {
+export function renderBoldText(text: string) {
   const parts = text.split(/(\*\*[^*\n]+\*\*)/g);
   return parts.map((part, i) =>
     part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
@@ -52,22 +55,56 @@ function MediaAttachment({
 }) {
   const [url, setUrl] = useState('');
   const [missing, setMissing] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     let active = true;
     let objUrl = '';
-    if (!message.mediaKey) {
+    setMissing(false);
+    setUrl('');
+
+    if (!message.mediaKey && !message.mediaId) {
       setMissing(true);
       return;
     }
+
+    const kind =
+      message.kind === 'video'
+        ? 'video'
+        : message.kind === 'audio'
+          ? 'audio'
+          : message.kind === 'image'
+            ? 'image'
+            : 'file';
+
     (async () => {
-      const blob = await loadMediaBlob(userId, message.mediaKey!);
+      let blob: Blob | null = null;
+      if (message.mediaKey) {
+        blob = await loadMediaBlob(userId, message.mediaKey);
+      }
+      if (!active) return;
+
+      if (!blob && message.mediaId) {
+        setDownloading(true);
+        try {
+          const downloaded = await fetchMediaBlob(message.mediaId);
+          if (!active) return;
+          if (downloaded) {
+            blob = downloaded;
+            const cacheKey = message.mediaKey || `msg:dl:${message.mediaId}`;
+            void saveMediaBlob(userId, cacheKey, downloaded);
+          }
+        } catch {
+          // ignore network error and show fallback
+        } finally {
+          if (active) setDownloading(false);
+        }
+      }
       if (!active) return;
       if (!blob) {
         setMissing(true);
         return;
       }
-      const kind = message.kind === 'video' ? 'video' : message.kind === 'audio' ? 'audio' : message.kind === 'image' ? 'image' : 'file';
       const mime = inferMime(blob.type || message.mime, message.name, kind);
       const norm = blob.type === mime ? blob : new Blob([blob], { type: mime });
       objUrl = URL.createObjectURL(norm);
@@ -77,7 +114,11 @@ function MediaAttachment({
       active = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [message.mediaKey, message.kind, message.mime, message.name, userId]);
+  }, [message.mediaKey, message.mediaId, message.kind, message.mime, message.name, userId]);
+
+  if (downloading) {
+    return <div className="text-[12px] opacity-80 py-2 px-1">Mengunduh media…</div>;
+  }
 
   if (missing) {
     return <div className="text-[12px] opacity-80 py-1">Berkas tidak tersimpan di perangkat ini.</div>;
@@ -170,6 +211,8 @@ export function MessageBubble({
   onSaveStickerFav,
   onOpenContactId,
   onVotePoll,
+  onOpenPinnedMsg,
+  locLabels,
 }: MessageBubbleProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -212,6 +255,7 @@ export function MessageBubble({
   if (message.isSystemBot || message.fromId === SYSTEM_BOT_ID) {
     const bodyStr = message.text || '';
     const isCoup = bodyStr.includes('ANTI-KUDETA') || bodyStr.includes('ANTI-COUP');
+    const isPinnedAnn = bodyStr.includes('[PINNED ANNOUNCEMENT]') || bodyStr.includes('PENGUMUMAN DISEMATKAN');
     const isMenu = bodyStr.includes('[MENU BOT') || bodyStr.includes('[GROUP GUARD BOT') || bodyStr.includes('1. .BRAT');
     const isBotSticker = message.kind === 'sticker' && message.mediaKey && message.sticker;
 
@@ -246,28 +290,68 @@ export function MessageBubble({
       );
     }
 
+    const cleanedPinText = bodyStr.replace(/^[^\n]*\[PINNED ANNOUNCEMENT\][^\n]*\n?/i, '').trim() || bodyStr;
+    const BotContainerTag = isPinnedAnn && onOpenPinnedMsg ? 'button' : 'div';
+
     return (
-      <div
-        className={`self-start max-w-[92%] sm:max-w-[78%] rounded-2xl px-4 py-3 border shadow-sm my-1 ${
-          isMenu ? 'text-left' : 'text-left'
+      <BotContainerTag
+        {...(isPinnedAnn && onOpenPinnedMsg
+          ? {
+              type: 'button' as const,
+              onClick: () => onOpenPinnedMsg(cleanedPinText, message),
+              title: locLabels?.pinHint || 'Klik untuk lihat pesan penuh',
+            }
+          : {})}
+        className={`self-start min-w-0 max-w-[94%] sm:max-w-[82%] overflow-hidden rounded-2xl px-4 py-3.5 my-1.5 text-left ${
+          isPinnedAnn && onOpenPinnedMsg ? 'cursor-pointer hover:brightness-[1.08] transition active:scale-[0.99]' : ''
         } ${
           isCoup
-            ? 'bg-[#fff1f2]/95 border-[#fb7185]/60 text-[#881337]'
-            : 'bg-[#ecfdf5]/95 border-[#10b981]/35 text-[#064e3b]'
+            ? 'bg-gradient-to-br from-[#4c0519]/95 via-[#881337]/95 to-[#1f2937]/95 border border-rose-400/70 text-rose-50 shadow-[0_8px_28px_-8px_rgba(225,29,72,0.55)]'
+            : 'xz-bot-card'
         }`}
       >
-        <div className="flex items-center justify-start gap-1.5 text-[10.5px] font-extrabold tracking-wider uppercase mb-1.5 opacity-90 border-b border-current/15 pb-1.5">
-          <Bot className="w-3.5 h-3.5 shrink-0" />
-          <span>{isCoup ? 'Bot Anti-Kudeta · ID 0' : 'Bot Penjaga Grup · ID 0'}</span>
+        <div
+          className={`flex items-center justify-between gap-2 text-[10.5px] font-extrabold tracking-wider uppercase mb-2 pb-2 border-b ${
+            isCoup ? 'border-rose-300/25' : 'border-cyan-300/25'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <span
+              className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 border shadow-inner ${
+                isCoup
+                  ? 'bg-rose-500/30 border-rose-300/50 text-rose-100'
+                  : 'bg-cyan-400/20 border-cyan-300/50 text-cyan-200'
+              }`}
+            >
+              <Bot className="w-3.5 h-3.5" />
+            </span>
+            <span className="truncate font-extrabold text-[11px] tracking-wide">
+              {isCoup ? 'BOT ANTI-KUDETA · ID 0' : 'BOT PENJAGA GRUP · ID 0'}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold tracking-widest shrink-0 ${
+                isCoup
+                  ? 'bg-rose-400/25 text-rose-100 border border-rose-300/40'
+                  : 'bg-emerald-400/25 text-emerald-100 border border-emerald-300/40'
+              }`}
+            >
+              SISTEM
+            </span>
+          </span>
+          {isPinnedAnn && onOpenPinnedMsg && (
+            <span className="text-[10px] font-bold normal-case tracking-normal text-cyan-200 bg-cyan-500/20 border border-cyan-300/35 px-2 py-0.5 rounded-full shrink-0">
+              {locLabels?.pinHint || 'Lihat penuh'}
+            </span>
+          )}
         </div>
         <div
-          className={`text-[12.5px] font-semibold leading-relaxed whitespace-pre-wrap ${
-            isMenu ? 'font-mono-id text-[12px]' : 'leading-snug'
+          className={`min-w-0 max-w-full text-[13px] font-semibold leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
+            isMenu ? 'font-mono-id text-[12px] text-cyan-50' : 'leading-snug'
           }`}
         >
           {renderBoldText(bodyStr)}
         </div>
-      </div>
+      </BotContainerTag>
     );
   }
 
@@ -279,7 +363,7 @@ export function MessageBubble({
       onTouchEnd={cancelPress}
       onTouchCancel={cancelPress}
       onContextMenu={handleContextMenu}
-      className={`group relative max-w-[min(86%,540px)] flex flex-col ${
+      className={`group relative min-w-0 max-w-[min(86%,540px)] flex flex-col ${
         message.mine ? 'self-end items-end' : 'self-start items-start'
       } transition-transform ${pressing ? 'scale-[0.97]' : ''} ${
         isFocused ? 'xz-focused-bubble max-w-[min(90vw,460px)]' : ''
@@ -289,14 +373,14 @@ export function MessageBubble({
         className={
           isSticker
             ? 'p-0.5 flex flex-col'
-            : `relative ${
+            : `relative min-w-0 max-w-full overflow-hidden ${
                 message.mine ? 'xz-msg-mine' : 'xz-msg-peer'
-              } ${isVisualMedia ? 'p-1.5 pb-2' : 'px-3.5 pt-2.5 pb-2'} whitespace-pre-wrap break-words`
+              } ${isVisualMedia ? 'p-1.5 pb-2' : message.kind === 'loc' ? 'p-2.5' : 'px-3.5 pt-2.5 pb-2'} whitespace-pre-wrap break-words [overflow-wrap:anywhere]`
         }
       >
         {isGroup && !message.mine && message.fromId && (
-          <div className="flex items-center gap-1.5 mb-1 text-[11px] font-extrabold text-[#00684a]">
-            <span className="font-mono-id">
+          <div className="flex items-center gap-1.5 mb-1 text-[11px] font-extrabold text-[#00684a] min-w-0">
+            <span className="font-mono-id truncate">
               {TEAM_META[message.fromId]?.name || `ID ${message.fromId}`}
             </span>
             <RoleInlineLabel id={message.fromId} role={TEAM_META[message.fromId]?.role} />
@@ -304,13 +388,16 @@ export function MessageBubble({
         )}
 
         {message.kind === 'text' && (
-          <div className="text-[14.5px] leading-[1.48]">{renderBoldText(message.text || '')}</div>
+          <div className="min-w-0 max-w-full text-[14.5px] leading-[1.48] break-words [overflow-wrap:anywhere]">
+            {renderBoldText(message.text || '')}
+          </div>
         )}
 
-        {isSticker && message.mediaKey && message.sticker && (
+        {isSticker && (message.mediaKey || message.mediaId) && message.sticker && (
           <StickerPlayer
             userId={userId}
-            mediaKey={message.mediaKey}
+            mediaKey={message.mediaKey || `msg:dl:${message.mediaId}`}
+            mediaId={message.mediaId}
             audioKey={message.audioKey}
             vid={message.sticker.vid}
             snd={message.sticker.snd}
@@ -328,26 +415,58 @@ export function MessageBubble({
           <MediaAttachment message={message} userId={userId} onOpenMedia={onOpenMedia} />
         )}
 
-        {message.kind === 'loc' && mapUrl && isSafeHttpUrl(mapUrl) && (
-          <a
-            href={mapUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex items-center gap-2.5 py-0.5 no-underline ${
-              message.mine ? 'text-white' : 'text-[#0750b5]'
-            }`}
-          >
-            <span className="w-8 h-8 rounded-xl bg-black/10 flex items-center justify-center shrink-0">
-              <MapPin className="w-4 h-4" />
-            </span>
-            <span className="text-[13px] font-bold">
-              Buka lokasi di peta
-              <span className="block text-[11px] font-mono-id font-medium opacity-80">
-                {message.lat?.toFixed(5)}, {message.lon?.toFixed(5)}
-              </span>
-            </span>
-          </a>
-        )}
+        {message.kind === 'loc' && message.lat != null && message.lon != null && mapUrl && isSafeHttpUrl(mapUrl) && (() => {
+          const lat = Number(message.lat);
+          const lon = Number(message.lon);
+          const d = 0.004;
+          const bbox = `${(lon - d).toFixed(5)},${(lat - d).toFixed(5)},${(lon + d).toFixed(5)},${(lat + d).toFixed(5)}`;
+          const embedUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(bbox)}&layer=mapnik&marker=${lat.toFixed(5)},${lon.toFixed(5)}`;
+          const geoUrl = `geo:${lat.toFixed(6)},${lon.toFixed(6)}?q=${lat.toFixed(6)},${lon.toFixed(6)}`;
+          return (
+            <div className="w-[min(278px,70vw)] flex flex-col gap-2 whitespace-normal">
+              <div className="relative w-full h-[146px] rounded-2xl overflow-hidden bg-[#dbeafe] border border-black/10 shadow-inner">
+                <iframe
+                  title={`${locLabels?.title || 'Lokasi'} ${lat.toFixed(4)}, ${lon.toFixed(4)}`}
+                  src={embedUrl}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  sandbox="allow-scripts allow-same-origin"
+                  className="w-full h-full border-0 pointer-events-none"
+                />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="w-8 h-8 rounded-full bg-rose-600/20 flex items-center justify-center">
+                    <MapPin className="w-5 h-5 text-rose-600 fill-rose-600 drop-shadow" />
+                  </div>
+                </div>
+              </div>
+              <div className="px-0.5">
+                <div className={`flex items-center gap-1.5 text-[14px] font-extrabold ${message.mine ? 'text-white' : 'text-[var(--ink)]'}`}>
+                  <span aria-hidden="true">📍</span>
+                  <span>{locLabels?.title || 'Lokasi'}</span>
+                </div>
+                <div className={`font-mono-id text-[11.5px] mt-0.5 ${message.mine ? 'text-white/85' : 'text-[var(--mute)]'}`}>
+                  {lat.toFixed(5)}, {lon.toFixed(5)}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 pt-0.5">
+                <a
+                  href={geoUrl}
+                  className="flex-1 text-center rounded-full px-3 py-2 text-[12px] font-extrabold bg-[#22c55e] hover:bg-[#16a34a] text-white no-underline shadow-sm transition"
+                >
+                  {locLabels?.openApp || 'Buka di aplikasi'}
+                </a>
+                <a
+                  href={mapUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 text-center rounded-full px-3 py-2 text-[12px] font-extrabold bg-[#1f2937] hover:bg-[#111827] text-white no-underline shadow-sm transition"
+                >
+                  {locLabels?.openWeb || 'Buka di web'}
+                </a>
+              </div>
+            </div>
+          );
+        })()}
 
         {message.kind === 'contact' && message.cid && (
           <div className="flex flex-col gap-2 min-w-[180px]">
@@ -442,7 +561,15 @@ export function MessageBubble({
         >
           {message.edited && <span className="font-sans italic">diedit</span>}
           <span>{formatTimeShort(message.at)}</span>
-          {message.mine && <span>{message.ok ? '✓✓' : '◷'}</span>}
+          {message.mine && (
+            message.singleTick ? (
+              <Check className="w-3.5 h-3.5 text-white/75 shrink-0" aria-label="Terkirim (centang 1)" />
+            ) : message.ok ? (
+              <CheckCheck className="w-3.5 h-3.5 text-white/95 shrink-0" aria-label="Terkirim" />
+            ) : (
+              <span>◷</span>
+            )
+          )}
         </div>
       </div>
 

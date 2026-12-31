@@ -44,24 +44,33 @@ export function CaptchaWidget({
   const [challenge, setChallenge] = useState<CaptchaChallenge | null>(null);
   const [answer, setAnswer] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const turnstileRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const useTurnstile = Boolean(turnstileSiteKey);
 
   const loadChallenge = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     setAnswer('');
     try {
       const data = await apiFetch<CaptchaChallenge>('/api/captcha/challenge');
       setChallenge(data);
       onChange({ captchaToken: data.token, captchaAnswer: '' });
-    } catch {
+    } catch (err) {
       setChallenge(null);
+      setLoadError(
+        err instanceof Error && err.message
+          ? err.message
+          : lang === 'en'
+            ? 'Failed to load CAPTCHA.'
+            : 'Gagal memuat kode CAPTCHA.'
+      );
       onChange({});
     } finally {
       setLoading(false);
     }
-  }, [onChange]);
+  }, [onChange, lang]);
 
   useEffect(() => {
     if (useTurnstile) return;
@@ -155,8 +164,18 @@ export function CaptchaWidget({
               className="w-full h-full object-contain select-none pointer-events-none"
             />
           ) : (
-            <span className="text-[11px] text-[var(--mute)] font-semibold">
-              {lang === 'en' ? 'Loading…' : 'Memuat…'}
+            <span className={`text-[11px] font-semibold px-1 text-center leading-tight ${loadError ? 'text-rose-700' : 'text-[var(--mute)]'}`}>
+              {loading
+                ? lang === 'en'
+                  ? 'Loading…'
+                  : 'Memuat…'
+                : loadError
+                  ? lang === 'en'
+                    ? 'Tap Refresh'
+                    : 'Ketuk Ganti'
+                  : lang === 'en'
+                    ? 'Loading…'
+                    : 'Memuat…'}
             </span>
           )}
         </div>
@@ -177,6 +196,11 @@ export function CaptchaWidget({
           }`}
         />
       </div>
+      {loadError && (
+        <p className={`mt-2 text-[11px] leading-snug ${dark ? 'text-rose-200' : 'text-rose-700'}`}>
+          {loadError}
+        </p>
+      )}
     </div>
   );
 }

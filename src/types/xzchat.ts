@@ -12,11 +12,88 @@ export interface AiModelOption {
   desc: string;
 }
 
+export type AvatarFrameId =
+  | 'none'
+  | 'royal_gold'
+  | 'elite_blue'
+  | 'elite_red'
+  | 'cyber_cyan'
+  | 'emerald_aura'
+  | 'solar_phoenix'
+  | 'frost_crystal'
+  | 'sakura_bloom'
+  | 'obsidian_neon'
+  | 'ocean_wave'
+  | 'amber_rune'
+  | 'silver_wing'
+  | 'aurora_prism'
+  | 'crimson_blade'
+  | 'rose_quartz'
+  | 'violet_velvet';
+
+export type ChatColorThemeId =
+  | 'emerald'
+  | 'ocean'
+  | 'violet'
+  | 'rose'
+  | 'amber'
+  | 'crimson'
+  | 'cyan'
+  | 'slate';
+
+export type StoryFilterId =
+  | 'normal'
+  | 'vivid'
+  | 'cinematic'
+  | 'noir'
+  | 'golden'
+  | 'cyberpunk'
+  | 'rose'
+  | 'emerald_mist'
+  | 'retro'
+  | 'frost'
+  | 'sunset'
+  | 'contrast';
+
+export type StoryMusicId =
+  | 'none'
+  | 'emerald_pulse'
+  | 'synthwave'
+  | 'lofi_chill'
+  | 'night_city'
+  | 'sunset_groove'
+  | 'soft_piano'
+  | 'cyber_drift'
+  | 'acoustic_breeze'
+  | 'custom';
+
+export interface StoryItem {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorRole: TeamRole;
+  authorFrame?: AvatarFrameId;
+  mediaType: 'image' | 'video';
+  mediaId: string;
+  mime: string;
+  caption?: string;
+  filterId: StoryFilterId;
+  musicId: StoryMusicId;
+  musicTitle?: string;
+  musicMediaId?: string;
+  musicMime?: string;
+  replaceVideoAudio?: boolean;
+  createdAt: number;
+  expiresAt: number;
+  viewedBy?: string[];
+}
+
 export interface UserProfile {
   id: string;
   name: string;
   email?: string;
   picture?: string;
+  avatarFrame?: AvatarFrameId;
   role: TeamRole;
   roleLabel: string;
   dailyLimit: number;
@@ -24,6 +101,9 @@ export interface UserProfile {
   remainingToday: number;
   isUnlimited?: boolean;
   provider: 'local' | 'google' | 'team';
+  blockedIds?: string[];
+  banUntil?: number | null;
+  banReason?: string;
 }
 
 export interface PublicContactResult {
@@ -32,6 +112,7 @@ export interface PublicContactResult {
   role: TeamRole;
   roleLabel: string;
   displayLabel: string;
+  avatarFrame?: AvatarFrameId;
 }
 
 export interface SavedContact {
@@ -42,6 +123,7 @@ export interface SavedContact {
   isTeam?: boolean;
   role?: TeamRole;
   roleLabel?: string;
+  avatarFrame?: AvatarFrameId;
 }
 
 export type MessageKind =
@@ -95,7 +177,23 @@ export interface GroupInfo {
   mutedIds?: string[];
   allowedIds?: string[];
   pinnedMsg?: GroupPinnedMessage;
+  isOfficial?: boolean;
   createdAt: number;
+}
+
+export interface TeamMemberSummary {
+  id: string;
+  username: string;
+  displayName: string;
+  role: TeamRole;
+  roleLabel: string;
+  avatarFrame?: AvatarFrameId;
+  createdAt: number;
+  lastLoginAt: number;
+  banUntil?: number | null;
+  banReason?: string;
+  bannedBy?: string;
+  isBanned?: boolean;
 }
 
 export type GroupBotCommand =
@@ -107,6 +205,7 @@ export type GroupBotCommand =
   | { cmd: 'adm'; targetId: string }
   | { cmd: 'radm'; targetId: string }
   | { cmd: 'rgb' }
+  | { cmd: 'rac' }
   | { cmd: 'ooa'; target: 'all' | string }
   | { cmd: 'uooa'; target: 'all' | string };
 
@@ -116,6 +215,8 @@ export interface ChatMessage {
   at: number;
   mine: boolean;
   ok?: boolean;
+  /** True when recipient is currently banned: renders single grey checkmark (✓). */
+  singleTick?: boolean;
   edited?: boolean;
   gone?: boolean;
   text?: string;
@@ -123,6 +224,7 @@ export interface ChatMessage {
   size?: number;
   mime?: string;
   mediaKey?: string;
+  mediaId?: string;
   audioKey?: string;
   sticker?: StickerMeta;
   lat?: number;
@@ -167,10 +269,23 @@ export interface CaptchaChallenge {
   expiresAt: number;
 }
 
+export interface CallSignalData {
+  callId: string;
+  groupId?: string;
+  kind: 'voice' | 'video';
+  signalType: 'offer' | 'answer' | 'ice' | 'ringing' | 'reject' | 'hangup';
+  sdp?: string;
+  candidate?: {
+    candidate: string;
+    sdpMid?: string | null;
+    sdpMLineIndex?: number | null;
+  };
+}
+
 export interface RelayEvent {
   fromId: string;
   msgId: string;
-  p2pType: 'new' | 'edit' | 'delete' | 'vote' | 'group_deleted';
+  p2pType: 'new' | 'edit' | 'delete' | 'vote' | 'group_deleted' | 'group_cleared' | 'call_signal';
   kind?: MessageKind;
   text?: string;
   lat?: number;
@@ -186,12 +301,18 @@ export interface RelayEvent {
     multi: boolean;
     sel?: number[];
   };
+  callSignal?: CallSignalData;
   at: number;
   isGroup?: boolean;
   groupId?: string;
   groupName?: string;
   groupMeta?: GroupInfo;
   bratText?: string;
+  mediaId?: string;
+  mediaName?: string;
+  mediaMime?: string;
+  mediaSize?: number;
+  stickerMeta?: StickerMeta;
 }
 
 export type StickerPlayState = 'idle' | 'playing' | 'ended';
