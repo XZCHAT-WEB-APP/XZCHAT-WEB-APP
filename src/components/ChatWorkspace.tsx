@@ -851,6 +851,7 @@ export function ChatWorkspace({
       musicTitle?: string;
       customAudioFile?: File | null;
       replaceVideoAudio: boolean;
+      onProgress?: (percent: number) => void;
     }): Promise<StoryPublishResult> => {
       try {
         let mediaBlob: Blob;
@@ -870,32 +871,33 @@ export function ChatWorkspace({
         if (mediaBlob.size > MAX_SERVER_MEDIA_RELAY_BYTES) {
           const errMsg =
             lang === 'en'
-              ? 'Story media max 25 MB (server) / 10 MB (Worker). Local chat supports up to 300 MB.'
-              : 'Media story maks. 25 MB (server) / 10 MB (Worker). Chat lokal mendukung hingga 300 MB.';
-          showToast(errMsg);
+              ? 'Story media max 300 MB.'
+              : 'Media story maksimal 300 MB.';
           return { ok: false, error: errMsg };
         }
-        showToast(lang === 'en' ? 'Uploading story…' : 'Mengunggah story…');
+        const hasCustomAudio = Boolean(payload.customAudioFile && payload.musicId === 'custom');
+        if (hasCustomAudio && payload.customAudioFile && payload.customAudioFile.size > 50 * 1024 * 1024) {
+          const errMsg = lang === 'en' ? 'Story audio max 50 MB.' : 'Audio story maksimal 50 MB.';
+          return { ok: false, error: errMsg };
+        }
         const uploadedMedia = await uploadMediaBlob({
           blob: mediaBlob,
           name: payload.file.name,
           mime: mediaBlob.type || (payload.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
+          onProgress: (pct) => payload.onProgress?.(hasCustomAudio ? Math.round(pct * 0.8) : Math.round(pct * 0.96)),
         });
         let musicMediaId: string | undefined;
-        if (payload.customAudioFile && payload.musicId === 'custom') {
-          if (payload.customAudioFile.size > 10 * 1024 * 1024) {
-            const errMsg = lang === 'en' ? 'Story audio max 10 MB.' : 'Audio story maksimal 10 MB.';
-            showToast(errMsg);
-            return { ok: false, error: errMsg };
-          }
+        if (hasCustomAudio && payload.customAudioFile) {
           const audioMime = inferMime(payload.customAudioFile.type, payload.customAudioFile.name, 'audio');
           const uploadedAudio = await uploadMediaBlob({
             blob: payload.customAudioFile,
             name: payload.customAudioFile.name,
             mime: audioMime,
+            onProgress: (pct) => payload.onProgress?.(80 + Math.round(pct * 0.16)),
           });
           musicMediaId = uploadedAudio.mediaId;
         }
+        payload.onProgress?.(98);
         const res = await apiFetch<{ ok: boolean; story: StoryItem }>('/api/stories', {
           method: 'POST',
           body: JSON.stringify({
@@ -911,6 +913,7 @@ export function ChatWorkspace({
           }),
         });
         if (res.story) {
+          payload.onProgress?.(100);
           const previewObjUrl = URL.createObjectURL(mediaBlob);
           setStoryMediaUrls((prev) => ({ ...prev, [res.story.mediaId]: previewObjUrl }));
           setStories((prev) => [res.story, ...prev.filter((s) => s.id !== res.story.id)]);
@@ -919,7 +922,6 @@ export function ChatWorkspace({
           return { ok: true };
         }
         const fallbackErr = lang === 'en' ? 'Server did not return the published story.' : 'Server tidak mengembalikan data story.';
-        showToast(fallbackErr);
         return { ok: false, error: fallbackErr };
       } catch (err) {
         const errMsg =
@@ -930,7 +932,6 @@ export function ChatWorkspace({
               : lang === 'en'
                 ? 'Failed to publish story.'
                 : 'Gagal mempublikasikan story.';
-        showToast(errMsg);
         return { ok: false, error: errMsg };
       }
     },
@@ -1417,18 +1418,31 @@ export function ChatWorkspace({
     if (blob.size > MAX_SERVER_MEDIA_RELAY_BYTES) {
       showToast(
         lang === 'en'
-          ? 'Saved locally (max 25 MB server / 10 MB Worker relay, up to 300 MB local).'
-          : 'Disimpan lokal (relay maks. 25 MB server / 10 MB Worker, lokal hingga 300 MB).'
+          ? 'File exceeds the 300 MB limit (saved locally only).'
+          : 'Ukuran berkas melebihi batas maksimal 300 MB (disimpan lokal saja).'
       );
       return undefined;
     }
     try {
+      const showPct = blob.size > 4 * 1024 * 1024;
+      let lastPctBucket = -1;
       showToast(lang === 'en' ? 'Uploading media…' : 'Mengunggah media…');
       const uploaded = await uploadMediaBlob({
         blob,
         name,
         mime,
         ...(isGroupId(peerId) ? { groupId: peerId } : { recipientId: peerId }),
+        onProgress: showPct
+          ? (pct) => {
+              const bucket = Math.floor(pct / 20);
+              if (bucket > lastPctBucket && pct < 100) {
+                lastPctBucket = bucket;
+                showToast(
+                  lang === 'en' ? `Uploading media… ${pct}%` : `Mengunggah media… ${pct}%`
+                );
+              }
+            }
+          : undefined,
       });
       return uploaded.mediaId;
     } catch (err) {

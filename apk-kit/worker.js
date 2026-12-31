@@ -51,8 +51,12 @@ const AI_MODELS = [
 const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbB67e9D8SDp7sB8iC2Y';
 const OFFICIAL_GROUP_ID = 'grp_xz_official';
 const OFFICIAL_GROUP_NAME = 'XZ OFFICIAL';
-const MAX_MEDIA_RELAY_BYTES = 10 * 1024 * 1024;
+const MAX_MEDIA_RELAY_BYTES = 300 * 1024 * 1024;
+const MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
+const MIN_MEDIA_CHUNK_BYTES = 64 * 1024;
+const MAX_MEDIA_CHUNK_BYTES = 6 * 1024 * 1024;
 const MEDIA_CHUNK_CHARS = 512 * 1024;
+const MEDIA_TTL_SEC = 7 * 86400;
 const MEDIA_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const SAFE_INLINE_MIME_PREFIXES = ['image/', 'video/', 'audio/'];
 const BLOCKED_MEDIA_MIMES = new Set([
@@ -402,6 +406,14 @@ function roleForGoogleEmail(env, email) {
 
 function getPortalPasscode(env) {
   return String(env.PORTAL_PASSCODE || '').trim();
+}
+
+function getTeamLoginNames(env) {
+  return {
+    '1': String(env.OWNER_USERNAME || 'XZURE').trim().toUpperCase(),
+    '2': String(env.KANAN_USERNAME || 'BLUE').trim().toUpperCase(),
+    '3': String(env.KIRI_USERNAME || 'RED').trim().toUpperCase(),
+  };
 }
 
 function getTeamEnvPasscode(env, id) {
@@ -848,7 +860,7 @@ function corsHeadersFor(request, env, requestOrigin) {
   }
 
   const headers = {
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-App-Token',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
@@ -871,6 +883,10 @@ function jsonRes(payload, status, cors, extraHeaders = {}) {
       Pragma: 'no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=(self), payment=(), usb=()',
+      'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'X-Permitted-Cross-Domain-Policies': 'none',
     },
   });
 }
@@ -1027,6 +1043,11 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // Block internal reference uploads from ever being served publicly
+    if (path.startsWith('/assets/aistudio/')) {
+      return applySecurityHeaders(new Response('Not found', { status: 404 }));
+    }
+
     // Serve frontend static assets & SPA fallback with full security headers
     if (!path.startsWith('/api/') && env.ASSETS) {
       const assetRes = await env.ASSETS.fetch(request);
@@ -1123,7 +1144,13 @@ export default {
           return jsonRes({ error: 'Konfirmasi kata sandi tidak cocok.' }, 400, cors);
         }
         const lower = username.toLowerCase();
-        if (lower === 'test' || lower === 'xzure_ai' || (await env.LIMIT_KV.get(`uname_${lower}`))) {
+        if (
+          lower === 'test' ||
+          lower === 'xzure_ai' ||
+          lower === 'bot' ||
+          Object.values(getTeamLoginNames(env)).some((n) => n.toLowerCase() === lower) ||
+          (await env.LIMIT_KV.get(`uname_${lower}`))
+        ) {
           return jsonRes({ error: 'Username sudah digunakan.' }, 409, cors);
         }
         const id = await allocateMemberId(env.LIMIT_KV);
@@ -1269,7 +1296,8 @@ export default {
         if (!username || !password) {
           return jsonRes({ error: 'Isi username dan kata sandi Tim.' }, 400, cors);
         }
-        const entry = Object.entries(TEAM_META).find(([, m]) => m.name === username);
+        const teamLoginNames = getTeamLoginNames(env);
+        const entry = Object.entries(teamLoginNames).find(([, name]) => name === username);
         if (!entry) {
           await recordKvAuthFailure(env.LIMIT_KV, 'team', ip);
           return jsonRes({ error: 'Username atau kata sandi Tim salah.' }, 401, cors);
@@ -1789,7 +1817,10 @@ export default {
         }
         const metaRaw = await env.LIMIT_KV.get(`med_${rawMediaId}_meta`);
         const meta = metaRaw ? JSON.parse(metaRaw) : null;
-        if (meta && meta.ownerId !== user.id) {
+        if (!meta) {
+          return jsonRes({ error: 'Media story tidak ditemukan di server. Unggah ulang lalu coba lagi.' }, 404, cors);
+        }
+        if (meta.ownerId !== user.id) {
           return jsonRes({ error: 'Anda tidak memiliki izin menggunakan media ini.' }, 403, cors);
         }
         const musicMediaIdRaw = typeof body.musicMediaId === 'string' ? body.musicMediaId.trim() : '';
@@ -1798,10 +1829,13 @@ export default {
         if (musicMediaId) {
           const mmRaw = await env.LIMIT_KV.get(`med_${musicMediaId}_meta`);
           const mm = mmRaw ? JSON.parse(mmRaw) : null;
-          if (mm && mm.ownerId !== user.id) {
+          if (!mm) {
+            return jsonRes({ error: 'Berkas audio story tidak ditemukan di server.' }, 404, cors);
+          }
+          if (mm.ownerId !== user.id) {
             return jsonRes({ error: 'Anda tidak memiliki izin menggunakan audio ini.' }, 403, cors);
           }
-          musicMime = mm?.mime || 'audio/mpeg';
+          musicMime = mm.mime || 'audio/mpeg';
         }
         const now = Date.now();
         const story = {
@@ -1876,6 +1910,7 @@ export default {
           lower === 'test' ||
           lower === 'xzure_ai' ||
           lower === 'bot' ||
+          Object.values(getTeamLoginNames(env)).some((n) => n.toLowerCase() === lower) ||
           Object.values(TEAM_META).some((m) => m.name.toLowerCase() === lower) ||
           (await env.LIMIT_KV.get(`uname_${lower}`))
         ) {
@@ -1917,9 +1952,151 @@ export default {
         );
       }
 
-      // Authenticated Media Relay (KV chunked, 7-day TTL, max 10 MB)
+      // Helper to validate media recipient/group permissions & block rules
+      async function validateWorkerMediaDest(recipientId, groupId) {
+        if (groupId) {
+          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+          if (!rawGrp) return { ok: false, status: 404, error: 'Grup tidak ditemukan.' };
+          const grp = JSON.parse(rawGrp);
+          if (!grp.members.includes(user.id)) return { ok: false, status: 403, error: 'Bukan anggota grup.' };
+          const sendCheck = canSendInGroup({ userId: user.id, userRole: user.role, group: grp });
+          if (!sendCheck.allowed) {
+            return {
+              ok: false,
+              status: 403,
+              error:
+                sendCheck.reason === 'official_only'
+                  ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim media di XZ OFFICIAL.'
+                  : sendCheck.reason === 'muted'
+                    ? 'Anda sedang dibisukan sementara di grup ini.'
+                    : 'Mode Owner & Admin saja (.OOA ALL).',
+            };
+          }
+          return { ok: true };
+        }
+        if (recipientId) {
+          const rec = await getUser(env.LIMIT_KV, recipientId);
+          if (!rec) return { ok: false, status: 404, error: `ID ${recipientId} tidak ditemukan.` };
+          if (Array.isArray(rec.blockedIds) && rec.blockedIds.includes(user.id)) {
+            return { ok: false, status: 403, error: 'Tidak dapat mengirim media ke pengguna ini.' };
+          }
+        }
+        return { ok: true };
+      }
+
+      // Authenticated Chunked Binary Media Relay (supports up to 300 MB; R2 preferred, raw KV binary fallback)
+      if (path === '/api/media/init' && request.method === 'POST') {
+        if (!(await checkKvRateLimit(env.LIMIT_KV, `media_${user.id}`, 300))) {
+          return jsonRes({ error: 'Terlalu banyak unggahan media. Tunggu sebentar.' }, 429, cors);
+        }
+        const body = await request.json();
+        const totalSize = Number(body.totalSize);
+        if (!Number.isInteger(totalSize) || totalSize <= 0 || totalSize > MAX_MEDIA_RELAY_BYTES) {
+          return jsonRes({ error: 'Ukuran berkas harus antara 1 byte hingga 300 MB.' }, 413, cors);
+        }
+        const reqChunk = Number(body.chunkSize || MEDIA_CHUNK_BYTES);
+        const chunkSize =
+          Number.isInteger(reqChunk) && reqChunk >= MIN_MEDIA_CHUNK_BYTES && reqChunk <= MAX_MEDIA_CHUNK_BYTES
+            ? reqChunk
+            : MEDIA_CHUNK_BYTES;
+        const recipientId = typeof body.recipientId === 'string' && body.recipientId.trim() ? body.recipientId.trim() : undefined;
+        const groupId = typeof body.groupId === 'string' && body.groupId.trim() ? body.groupId.trim() : undefined;
+        const destCheck = await validateWorkerMediaDest(recipientId, groupId);
+        if (!destCheck.ok) return jsonRes({ error: destCheck.error }, destCheck.status, cors);
+
+        const mediaId = `md_${Date.now().toString(36)}${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`;
+        const totalChunks = Math.ceil(totalSize / chunkSize);
+        const pending = {
+          mediaId,
+          ownerId: user.id,
+          recipientId: groupId ? undefined : recipientId,
+          groupId,
+          declaredMime: sanitizeMediaMime(body.mime),
+          verifiedMime: 'application/octet-stream',
+          name: cleanText(body.name, 120) || 'media',
+          totalSize,
+          chunkSize,
+          totalChunks,
+          received: [],
+          storage: env.MEDIA_BUCKET ? 'r2' : 'kv-bin',
+          createdAt: Date.now(),
+        };
+        await env.LIMIT_KV.put(`med_${mediaId}_pending`, JSON.stringify(pending), { expirationTtl: 1800 });
+        return jsonRes({ ok: true, mediaId, chunkSize, totalChunks }, 201, cors);
+      }
+
+      const chunkMatch = /^\/api\/media\/([A-Za-z0-9_-]{8,64})\/chunk\/(\d+)$/.exec(path);
+      if (chunkMatch && request.method === 'PUT') {
+        if (!(await checkKvRateLimit(env.LIMIT_KV, `media_${user.id}`, 300))) {
+          return jsonRes({ error: 'Terlalu banyak unggahan bagian media. Tunggu sebentar.' }, 429, cors);
+        }
+        const mediaId = chunkMatch[1];
+        const index = Number(chunkMatch[2]);
+        const pendRaw = await env.LIMIT_KV.get(`med_${mediaId}_pending`);
+        if (!pendRaw) {
+          return jsonRes({ error: 'Sesi unggahan tidak ditemukan atau sudah kedaluwarsa.' }, 404, cors);
+        }
+        const pending = JSON.parse(pendRaw);
+        if (pending.ownerId !== user.id) {
+          return jsonRes({ error: 'Tidak memiliki izin mengunggah bagian berkas ini.' }, 403, cors);
+        }
+        if (!Number.isInteger(index) || index < 0 || index >= pending.totalChunks) {
+          return jsonRes({ error: 'Indeks bagian unggahan di luar batas.' }, 400, cors);
+        }
+        const buf = await request.arrayBuffer();
+        const expectedLen = Math.min(pending.chunkSize, pending.totalSize - index * pending.chunkSize);
+        if (buf.byteLength !== expectedLen || buf.byteLength === 0) {
+          return jsonRes({ error: 'Ukuran bagian berkas tidak sesuai.' }, 400, cors);
+        }
+        if (index === 0) {
+          pending.verifiedMime = verifySafeMediaMimeBytes(new Uint8Array(buf.slice(0, 128)), pending.declaredMime);
+        }
+        if (pending.storage === 'r2' && env.MEDIA_BUCKET) {
+          await env.MEDIA_BUCKET.put(`media/${mediaId}/c_${index}`, buf, {
+            httpMetadata: { contentType: pending.verifiedMime },
+          });
+        } else {
+          await env.LIMIT_KV.put(`med_${mediaId}_b_${index}`, buf, { expirationTtl: MEDIA_TTL_SEC });
+        }
+        if (!pending.received.includes(index)) pending.received.push(index);
+        await env.LIMIT_KV.put(`med_${mediaId}_pending`, JSON.stringify(pending), { expirationTtl: 1800 });
+        return jsonRes({ ok: true, index, receivedCount: pending.received.length, totalChunks: pending.totalChunks }, 200, cors);
+      }
+
+      const completeMatch = /^\/api\/media\/([A-Za-z0-9_-]{8,64})\/complete$/.exec(path);
+      if (completeMatch && request.method === 'POST') {
+        const mediaId = completeMatch[1];
+        const pendRaw = await env.LIMIT_KV.get(`med_${mediaId}_pending`);
+        if (!pendRaw) {
+          return jsonRes({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, 404, cors);
+        }
+        const pending = JSON.parse(pendRaw);
+        if (pending.ownerId !== user.id) {
+          return jsonRes({ error: 'Tidak memiliki izin menyelesaikan unggahan ini.' }, 403, cors);
+        }
+        if (!Array.isArray(pending.received) || pending.received.length !== pending.totalChunks) {
+          return jsonRes({ error: 'Sebagian berkas belum selesai diunggah.' }, 400, cors);
+        }
+        const meta = {
+          mediaId,
+          ownerId: pending.ownerId,
+          recipientId: pending.recipientId,
+          groupId: pending.groupId,
+          mime: pending.verifiedMime,
+          name: pending.name,
+          size: pending.totalSize,
+          chunks: pending.totalChunks,
+          storage: pending.storage,
+          createdAt: Date.now(),
+        };
+        await env.LIMIT_KV.put(`med_${mediaId}_meta`, JSON.stringify(meta), { expirationTtl: MEDIA_TTL_SEC });
+        await env.LIMIT_KV.delete(`med_${mediaId}_pending`);
+        return jsonRes({ ok: true, mediaId, mime: meta.mime, name: meta.name, size: meta.size }, 201, cors);
+      }
+
+      // Legacy single-request base64 upload (kept for backwards compatibility)
       if (path === '/api/media/upload' && request.method === 'POST') {
-        if (!(await checkKvRateLimit(env.LIMIT_KV, `media_${user.id}`, 30))) {
+        if (!(await checkKvRateLimit(env.LIMIT_KV, `media_${user.id}`, 300))) {
           return jsonRes({ error: 'Terlalu banyak unggahan media. Tunggu sebentar.' }, 429, cors);
         }
         const body = await request.json();
@@ -1928,35 +2105,14 @@ export default {
         const b64 = rawData.includes(',') ? rawData.split(',')[1] : rawData;
         if (!b64) return jsonRes({ error: 'Data media kosong.' }, 400, cors);
 
-        const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim() : undefined;
-        const groupId = typeof body.groupId === 'string' ? body.groupId.trim() : undefined;
-        if (groupId) {
-          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
-          if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
-          const grp = JSON.parse(rawGrp);
-          if (!grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
-          const sendCheck = canSendInGroup({ userId: user.id, userRole: user.role, group: grp });
-          if (!sendCheck.allowed) {
-            return jsonRes(
-              {
-                error:
-                  sendCheck.reason === 'official_only'
-                    ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim media di XZ OFFICIAL.'
-                    : sendCheck.reason === 'muted'
-                      ? 'Anda sedang dibisukan sementara di grup ini.'
-                      : 'Mode Owner & Admin saja (.OOA ALL).',
-              },
-              403,
-              cors
-            );
-          }
-        } else if (recipientId && !(await getUser(env.LIMIT_KV, recipientId))) {
-          return jsonRes({ error: `ID ${recipientId} tidak ditemukan.` }, 404, cors);
-        }
+        const recipientId = typeof body.recipientId === 'string' && body.recipientId.trim() ? body.recipientId.trim() : undefined;
+        const groupId = typeof body.groupId === 'string' && body.groupId.trim() ? body.groupId.trim() : undefined;
+        const destCheck = await validateWorkerMediaDest(recipientId, groupId);
+        if (!destCheck.ok) return jsonRes({ error: destCheck.error }, destCheck.status, cors);
 
         const approxBytes = Math.floor((b64.length * 3) / 4);
         if (approxBytes === 0 || approxBytes > MAX_MEDIA_RELAY_BYTES) {
-          return jsonRes({ error: 'Ukuran berkas melebihi batas relay Worker 10 MB (tersimpan lokal hingga 300 MB).' }, 413, cors);
+          return jsonRes({ error: 'Ukuran berkas melebihi batas maksimal 300 MB.' }, 413, cors);
         }
         let headBytes;
         try {
@@ -1969,7 +2125,7 @@ export default {
           await env.LIMIT_KV.put(
             `med_${mediaId}_c_${i}`,
             b64.slice(i * MEDIA_CHUNK_CHARS, (i + 1) * MEDIA_CHUNK_CHARS),
-            { expirationTtl: 7 * 86400 }
+            { expirationTtl: MEDIA_TTL_SEC }
           );
         }
         const mime = verifySafeMediaMimeBytes(headBytes, sanitizeMediaMime(body.mime));
@@ -1983,9 +2139,10 @@ export default {
           name,
           size: approxBytes,
           chunks,
+          storage: 'kv-b64',
           createdAt: Date.now(),
         };
-        await env.LIMIT_KV.put(`med_${mediaId}_meta`, JSON.stringify(meta), { expirationTtl: 7 * 86400 });
+        await env.LIMIT_KV.put(`med_${mediaId}_meta`, JSON.stringify(meta), { expirationTtl: MEDIA_TTL_SEC });
         return jsonRes({ ok: true, mediaId, mime, name, size: approxBytes }, 201, cors);
       }
 
@@ -2023,6 +2180,58 @@ export default {
         if (!allowed) {
           return jsonRes({ error: 'Anda tidak memiliki izin mengakses berkas ini.' }, 403, cors);
         }
+        const isInlineSafe = SAFE_INLINE_MIME_PREFIXES.some((p) => meta.mime.startsWith(p));
+        const headers = {
+          ...cors,
+          'Content-Type': meta.mime,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'X-Permitted-Cross-Domain-Policies': 'none',
+          'Cache-Control': 'private, max-age=86400',
+        };
+        if (!isInlineSafe) {
+          headers['Content-Disposition'] = `attachment; filename="${String(meta.name || 'file').replace(/["\\\r\n]/g, '_')}"`;
+        }
+        if (meta.storage === 'r2' && env.MEDIA_BUCKET) {
+          const totalChunks = Number(meta.chunks || 0);
+          headers['Content-Length'] = String(meta.size || 0);
+          const stream = new ReadableStream({
+            async start(controller) {
+              for (let i = 0; i < totalChunks; i++) {
+                const obj = await env.MEDIA_BUCKET.get(`media/${mediaId}/c_${i}`);
+                if (!obj) {
+                  controller.error(new Error('Chunk missing'));
+                  return;
+                }
+                const arr = await obj.arrayBuffer();
+                controller.enqueue(new Uint8Array(arr));
+              }
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers });
+        }
+        if (meta.storage === 'kv-bin') {
+          const totalChunks = Number(meta.chunks || 0);
+          headers['Content-Length'] = String(meta.size || 0);
+          const stream = new ReadableStream({
+            async start(controller) {
+              for (let i = 0; i < totalChunks; i++) {
+                const arr = await env.LIMIT_KV.get(`med_${mediaId}_b_${i}`, 'arrayBuffer');
+                if (!arr) {
+                  controller.error(new Error('Chunk missing'));
+                  return;
+                }
+                controller.enqueue(new Uint8Array(arr));
+              }
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers });
+        }
+        // Legacy base64 KV fallback
         let fullB64 = '';
         for (let i = 0; i < (meta.chunks || 0); i++) {
           const chunk = await env.LIMIT_KV.get(`med_${mediaId}_c_${i}`);
@@ -2030,16 +2239,7 @@ export default {
           fullB64 += chunk;
         }
         const bytes = base64ToBytes(fullB64);
-        const isInlineSafe = SAFE_INLINE_MIME_PREFIXES.some((p) => meta.mime.startsWith(p));
-        const headers = {
-          ...cors,
-          'Content-Type': meta.mime,
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'private, max-age=86400',
-        };
-        if (!isInlineSafe) {
-          headers['Content-Disposition'] = `attachment; filename="${String(meta.name || 'file').replace(/["\\\r\n]/g, '_')}"`;
-        }
+        headers['Content-Length'] = String(bytes.byteLength);
         return new Response(bytes, { status: 200, headers });
       }
 

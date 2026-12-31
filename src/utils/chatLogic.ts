@@ -7,8 +7,9 @@ export const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb9G6D71yT
 export const OFFICIAL_GROUP_ID = 'grp_xz_official';
 export const OFFICIAL_GROUP_NAME = 'XZ OFFICIAL';
 export const MAX_FILE_BYTES = 300 * 1024 * 1024;
-export const MAX_MEDIA_RELAY_BYTES = 10 * 1024 * 1024;
-export const MAX_SERVER_MEDIA_RELAY_BYTES = 25 * 1024 * 1024;
+export const MAX_MEDIA_RELAY_BYTES = 300 * 1024 * 1024;
+export const MAX_SERVER_MEDIA_RELAY_BYTES = 300 * 1024 * 1024;
+export const MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
 export const MAX_STICKER_BYTES = 20 * 1024 * 1024;
 
 export interface AvatarFrameDef {

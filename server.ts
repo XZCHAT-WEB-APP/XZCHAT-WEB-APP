@@ -967,6 +967,10 @@ app.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
   }
+  if (req.path.startsWith('/assets/aistudio/')) {
+    res.status(404).end();
+    return;
+  }
   next();
 });
 
@@ -1006,13 +1010,16 @@ app.use('/api/users', createRateLimiter(35, 60_000));
 app.use('/api/messages', createRateLimiter(180, 60_000));
 app.use('/api/groups', createRateLimiter(120, 60_000));
 app.use('/api/team', createRateLimiter(30, 60_000));
-app.use('/api/media', createRateLimiter(40, 60_000));
+app.use('/api/media', createRateLimiter(300, 60_000));
 app.use('/api/calls', createRateLimiter(120, 60_000));
 app.use('/api/ai', createRateLimiter(30, 60_000));
 
 const defaultJsonParser = express.json({ limit: '8mb' });
 app.use((req, res, next) => {
-  if (req.path === '/api/media/upload') {
+  if (
+    req.path === '/api/media/upload' ||
+    (req.path.startsWith('/api/media/') && req.path.includes('/chunk/'))
+  ) {
     next();
     return;
   }
@@ -1836,15 +1843,40 @@ app.post('/api/stories', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const meta = store.mediaMeta[rawMediaId];
-  if (meta && meta.ownerId !== req.user!.id) {
-    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan media ini.' });
+  const mediaDiskPath = path.resolve(MEDIA_DIR, rawMediaId);
+  if (
+    !meta ||
+    meta.ownerId !== req.user!.id ||
+    !mediaDiskPath.startsWith(MEDIA_DIR + path.sep) ||
+    !fs.existsSync(mediaDiskPath)
+  ) {
+    res.status(meta && meta.ownerId !== req.user!.id ? 403 : 404).json({
+      error:
+        meta && meta.ownerId !== req.user!.id
+          ? 'Anda tidak memiliki izin menggunakan media ini.'
+          : 'Media story tidak ditemukan di server. Unggah ulang lalu coba lagi.',
+    });
     return;
   }
   const musicMediaIdRaw = typeof body.musicMediaId === 'string' ? body.musicMediaId.trim() : '';
   const musicMediaId = MEDIA_ID_PATTERN.test(musicMediaIdRaw) ? musicMediaIdRaw : undefined;
-  if (musicMediaId && store.mediaMeta[musicMediaId] && store.mediaMeta[musicMediaId].ownerId !== req.user!.id) {
-    res.status(403).json({ error: 'Anda tidak memiliki izin menggunakan audio ini.' });
-    return;
+  if (musicMediaId) {
+    const musicMeta = store.mediaMeta[musicMediaId];
+    const musicDiskPath = path.resolve(MEDIA_DIR, musicMediaId);
+    if (
+      !musicMeta ||
+      musicMeta.ownerId !== req.user!.id ||
+      !musicDiskPath.startsWith(MEDIA_DIR + path.sep) ||
+      !fs.existsSync(musicDiskPath)
+    ) {
+      res.status(musicMeta && musicMeta.ownerId !== req.user!.id ? 403 : 404).json({
+        error:
+          musicMeta && musicMeta.ownerId !== req.user!.id
+            ? 'Anda tidak memiliki izin menggunakan audio ini.'
+            : 'Berkas audio story tidak ditemukan di server.',
+      });
+      return;
+    }
   }
 
   const now = Date.now();
@@ -1969,7 +2001,280 @@ app.post('/api/team/create-member', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-// ================= AUTHENTICATED MEDIA RELAY (IMAGES / VIDEO / AUDIO / FILES) =================
+// ================= AUTHENTICATED MEDIA RELAY (STREAMING UP TO 300 MB) =================
+interface PendingMediaUpload {
+  mediaId: string;
+  ownerId: string;
+  recipientId?: string;
+  groupId?: string;
+  declaredMime: string;
+  verifiedMime: string;
+  name: string;
+  totalSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  received: Set<number>;
+  partPath: string;
+  createdAt: number;
+}
+
+const DEFAULT_MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
+const MIN_MEDIA_CHUNK_BYTES = 64 * 1024;
+const MAX_MEDIA_CHUNK_BYTES = 6 * 1024 * 1024;
+const PENDING_UPLOAD_TTL_MS = 30 * 60 * 1000;
+const MAX_ACTIVE_UPLOADS_PER_USER = 12;
+const pendingUploads = new Map<string, PendingMediaUpload>();
+
+function ensureMediaDir() {
+  if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
+  }
+}
+
+function cleanupStalePendingUploads() {
+  const cutoff = Date.now() - PENDING_UPLOAD_TTL_MS;
+  for (const [id, entry] of pendingUploads.entries()) {
+    if (entry.createdAt < cutoff) {
+      pendingUploads.delete(id);
+      try {
+        if (fs.existsSync(entry.partPath)) fs.unlinkSync(entry.partPath);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+function validateMediaDestination(
+  req: AuthedRequest,
+  recipientId: string | undefined,
+  groupId: string | undefined
+): { ok: true } | { ok: false; status: number; error: string } {
+  const myId = req.user!.id;
+  if (groupId) {
+    const grp = store.groups[groupId];
+    if (!grp || !grp.members.includes(myId)) {
+      return { ok: false, status: 403, error: 'Anda bukan anggota grup ini.' };
+    }
+    const sendCheck = canSendInGroup({ userId: myId, userRole: req.user!.role, group: grp });
+    if (!sendCheck.allowed) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          sendCheck.reason === 'official_only'
+            ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim media di XZ OFFICIAL.'
+            : sendCheck.reason === 'muted'
+              ? 'Anda sedang dibisukan sementara di grup ini.'
+              : 'Mode Owner & Admin saja (.OOA ALL).',
+      };
+    }
+    return { ok: true };
+  }
+  if (recipientId) {
+    if (!store.usersById[recipientId]) {
+      return { ok: false, status: 404, error: `ID ${recipientId} tidak ditemukan.` };
+    }
+    if (isBlockedBy(recipientId, myId)) {
+      return { ok: false, status: 403, error: 'Tidak dapat mengirim media ke pengguna ini.' };
+    }
+  }
+  return { ok: true };
+}
+
+// Step 1: Initialize chunked raw binary upload (supports up to 300 MB)
+app.post('/api/media/init', requireAuth, (req: AuthedRequest, res) => {
+  cleanupStalePendingUploads();
+  const body = (req.body || {}) as Record<string, unknown>;
+  const myId = req.user!.id;
+  const activeCount = Array.from(pendingUploads.values()).filter((p) => p.ownerId === myId).length;
+  if (activeCount >= MAX_ACTIVE_UPLOADS_PER_USER) {
+    res.status(429).json({ error: 'Terlalu banyak unggahan berlangsung sekaligus. Tunggu sebentar.' });
+    return;
+  }
+
+  const totalSize = Number(body.totalSize);
+  if (!Number.isInteger(totalSize) || totalSize <= 0 || totalSize > MAX_SERVER_MEDIA_RELAY_BYTES) {
+    res.status(413).json({
+      error: 'Ukuran berkas harus antara 1 byte hingga 300 MB.',
+    });
+    return;
+  }
+  const requestedChunk = Number(body.chunkSize || DEFAULT_MEDIA_CHUNK_BYTES);
+  const chunkSize =
+    Number.isInteger(requestedChunk) && requestedChunk >= MIN_MEDIA_CHUNK_BYTES && requestedChunk <= MAX_MEDIA_CHUNK_BYTES
+      ? requestedChunk
+      : DEFAULT_MEDIA_CHUNK_BYTES;
+
+  const recipientId = typeof body.recipientId === 'string' && body.recipientId.trim() ? body.recipientId.trim() : undefined;
+  const groupId = typeof body.groupId === 'string' && body.groupId.trim() ? body.groupId.trim() : undefined;
+  const destCheck = validateMediaDestination(req, recipientId, groupId);
+  if (!destCheck.ok) {
+    res.status(destCheck.status).json({ error: destCheck.error });
+    return;
+  }
+
+  const mediaId = `md_${Date.now().toString(36)}${crypto.randomBytes(8).toString('hex')}`;
+  ensureMediaDir();
+  const partPath = path.resolve(MEDIA_DIR, `${mediaId}.part`);
+  if (!partPath.startsWith(MEDIA_DIR + path.sep)) {
+    res.status(400).json({ error: 'ID media tidak valid.' });
+    return;
+  }
+
+  const totalChunks = Math.ceil(totalSize / chunkSize);
+  const declaredMime = sanitizeMediaMime(body.mime);
+  const name = cleanText(body.name, 120) || 'media';
+
+  // Touch empty file with strict permissions
+  const fd = fs.openSync(partPath, 'w', 0o600);
+  fs.closeSync(fd);
+
+  pendingUploads.set(mediaId, {
+    mediaId,
+    ownerId: myId,
+    recipientId: groupId ? undefined : recipientId,
+    groupId,
+    declaredMime,
+    verifiedMime: 'application/octet-stream',
+    name,
+    totalSize,
+    chunkSize,
+    totalChunks,
+    received: new Set<number>(),
+    partPath,
+    createdAt: Date.now(),
+  });
+
+  res.status(201).json({ ok: true, mediaId, chunkSize, totalChunks });
+});
+
+// Step 2: Receive raw binary chunk and write directly to disk offset (low RAM)
+app.put(
+  '/api/media/:mediaId/chunk/:index',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '6mb' }),
+  (req: AuthedRequest, res) => {
+    const mediaId = String(req.params.mediaId || '').trim();
+    const indexStr = String(req.params.index || '').trim();
+    if (!MEDIA_ID_PATTERN.test(mediaId) || !/^\d+$/.test(indexStr)) {
+      res.status(400).json({ error: 'Parameter bagian unggahan tidak valid.' });
+      return;
+    }
+    const index = Number(indexStr);
+    const pending = pendingUploads.get(mediaId);
+    if (!pending) {
+      res.status(404).json({ error: 'Sesi unggahan tidak ditemukan atau sudah kedaluwarsa.' });
+      return;
+    }
+    if (pending.ownerId !== req.user!.id) {
+      res.status(403).json({ error: 'Tidak memiliki izin mengunggah bagian berkas ini.' });
+      return;
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= pending.totalChunks) {
+      res.status(400).json({ error: 'Indeks bagian unggahan di luar batas.' });
+      return;
+    }
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const expectedLen = Math.min(pending.chunkSize, pending.totalSize - index * pending.chunkSize);
+    if (buf.length !== expectedLen || buf.length === 0) {
+      res.status(400).json({ error: 'Ukuran bagian berkas tidak sesuai.' });
+      return;
+    }
+    if (!pending.partPath.startsWith(MEDIA_DIR + path.sep)) {
+      res.status(400).json({ error: 'Jalur berkas tidak valid.' });
+      return;
+    }
+    if (index === 0) {
+      pending.verifiedMime = verifySafeMediaMime(buf, pending.declaredMime);
+    }
+    let fd = -1;
+    try {
+      fd = fs.openSync(pending.partPath, 'r+');
+      fs.writeSync(fd, buf, 0, buf.length, index * pending.chunkSize);
+    } catch {
+      res.status(500).json({ error: 'Gagal menyimpan bagian berkas ke server.' });
+      return;
+    } finally {
+      if (fd >= 0) fs.closeSync(fd);
+    }
+    pending.received.add(index);
+    res.json({ ok: true, index, receivedCount: pending.received.size, totalChunks: pending.totalChunks });
+  }
+);
+
+// Step 3: Finalize chunked upload after verifying completeness & exact file size
+app.post('/api/media/:mediaId/complete', requireAuth, (req: AuthedRequest, res) => {
+  const mediaId = String(req.params.mediaId || '').trim();
+  if (!MEDIA_ID_PATTERN.test(mediaId)) {
+    res.status(400).json({ error: 'ID media tidak valid.' });
+    return;
+  }
+  const pending = pendingUploads.get(mediaId);
+  if (!pending) {
+    res.status(404).json({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' });
+    return;
+  }
+  if (pending.ownerId !== req.user!.id) {
+    res.status(403).json({ error: 'Tidak memiliki izin menyelesaikan unggahan ini.' });
+    return;
+  }
+  if (pending.received.size !== pending.totalChunks) {
+    res.status(400).json({ error: 'Sebagian berkas belum selesai diunggah.' });
+    return;
+  }
+  const targetPath = path.resolve(MEDIA_DIR, mediaId);
+  if (!pending.partPath.startsWith(MEDIA_DIR + path.sep) || !targetPath.startsWith(MEDIA_DIR + path.sep)) {
+    res.status(400).json({ error: 'Jalur berkas tidak valid.' });
+    return;
+  }
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(pending.partPath);
+  } catch {
+    pendingUploads.delete(mediaId);
+    res.status(404).json({ error: 'Berkas sementara hilang. Silakan unggah ulang.' });
+    return;
+  }
+  if (st.size !== pending.totalSize) {
+    pendingUploads.delete(mediaId);
+    try {
+      fs.unlinkSync(pending.partPath);
+    } catch {
+      // ignore
+    }
+    res.status(400).json({ error: 'Total ukuran berkas tidak sesuai. Silakan unggah ulang.' });
+    return;
+  }
+  fs.renameSync(pending.partPath, targetPath);
+  try {
+    fs.chmodSync(targetPath, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  pendingUploads.delete(mediaId);
+
+  store.mediaMeta[mediaId] = {
+    mediaId,
+    ownerId: pending.ownerId,
+    recipientId: pending.recipientId,
+    groupId: pending.groupId,
+    mime: pending.verifiedMime,
+    name: pending.name,
+    size: pending.totalSize,
+    createdAt: Date.now(),
+  };
+  persistStore();
+  res.status(201).json({
+    ok: true,
+    mediaId,
+    mime: pending.verifiedMime,
+    name: pending.name,
+    size: pending.totalSize,
+  });
+});
+
+// Legacy single-request base64 upload (kept for backwards compatibility with older clients)
 app.post('/api/media/upload', requireAuth, express.json({ limit: '36mb' }), (req: AuthedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const mediaId = `md_${Date.now().toString(36)}${crypto.randomBytes(8).toString('hex')}`;
@@ -1983,26 +2288,9 @@ app.post('/api/media/upload', requireAuth, express.json({ limit: '36mb' }), (req
   const groupId = typeof body.groupId === 'string' ? body.groupId.trim() : undefined;
   const myId = req.user!.id;
 
-  if (groupId) {
-    const grp = store.groups[groupId];
-    if (!grp || !grp.members.includes(myId)) {
-      res.status(403).json({ error: 'Anda bukan anggota grup ini.' });
-      return;
-    }
-    const sendCheck = canSendInGroup({ userId: myId, userRole: req.user!.role, group: grp });
-    if (!sendCheck.allowed) {
-      res.status(403).json({
-        error:
-          sendCheck.reason === 'official_only'
-            ? 'Hanya Owner, Tangan Kanan, dan Tangan Kiri yang dapat mengirim media di XZ OFFICIAL.'
-            : sendCheck.reason === 'muted'
-              ? 'Anda sedang dibisukan sementara di grup ini.'
-              : 'Mode Owner & Admin saja (.OOA ALL).',
-      });
-      return;
-    }
-  } else if (recipientId && !store.usersById[recipientId]) {
-    res.status(404).json({ error: `ID ${recipientId} tidak ditemukan.` });
+  const destCheck = validateMediaDestination(req, recipientId, groupId);
+  if (!destCheck.ok) {
+    res.status(destCheck.status).json({ error: destCheck.error });
     return;
   }
 
@@ -2014,13 +2302,11 @@ app.post('/api/media/upload', requireAuth, express.json({ limit: '36mb' }), (req
     return;
   }
   if (buf.length === 0 || buf.length > MAX_SERVER_MEDIA_RELAY_BYTES) {
-    res.status(413).json({ error: 'Ukuran berkas melebihi batas relay server 25 MB (tetap tersimpan lokal hingga 300 MB).' });
+    res.status(413).json({ error: 'Ukuran berkas melebihi batas maksimal 300 MB.' });
     return;
   }
 
-  if (!fs.existsSync(MEDIA_DIR)) {
-    fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
-  }
+  ensureMediaDir();
   const targetPath = path.resolve(MEDIA_DIR, mediaId);
   if (!targetPath.startsWith(MEDIA_DIR + path.sep)) {
     res.status(400).json({ error: 'ID media tidak valid.' });
@@ -2078,14 +2364,51 @@ app.get('/api/media/:mediaId', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Berkas media tidak tersedia di server.' });
     return;
   }
+
+  const stat = fs.statSync(targetPath);
+  const fileSize = stat.size;
   const isInlineSafe = SAFE_INLINE_MIME_PREFIXES.some((p) => meta.mime.startsWith(p));
   res.setHeader('Content-Type', meta.mime);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'private, max-age=86400');
   if (!isInlineSafe) {
     res.setHeader('Content-Disposition', `attachment; filename="${meta.name.replace(/["\\\r\n]/g, '_')}"`);
   }
-  res.sendFile(targetPath);
+
+  // HTTP Range streaming (206 Partial Content) for smooth large video/audio seeking
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && typeof rangeHeader === 'string') {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      res.status(416).end();
+      return;
+    }
+    const start = match[1] ? Number(match[1]) : 0;
+    const end = match[2] ? Number(match[2]) : fileSize - 1;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start ||
+      start >= fileSize ||
+      end >= fileSize
+    ) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      res.status(416).end();
+      return;
+    }
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    fs.createReadStream(targetPath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(fileSize));
+  fs.createReadStream(targetPath).pipe(res);
 });
 
 // Lightweight ephemeral typing indicator signal (6s TTL, zero AI quota deduction)

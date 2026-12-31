@@ -91,7 +91,7 @@ describe('XZChat roles, quotas, file cap, and model sanitization', () => {
     assert.equal(formatQuotaDisplay(-5, 150, 'MEMBER'), '0/150');
 
     assert.equal(MAX_FILE_BYTES, 300 * 1024 * 1024);
-    assert.equal(MAX_SERVER_MEDIA_RELAY_BYTES, 25 * 1024 * 1024);
+    assert.equal(MAX_SERVER_MEDIA_RELAY_BYTES, 300 * 1024 * 1024);
 
     assert.equal(getMaxCharsForRole('OWNER'), 1500);
     assert.equal(getMaxCharsForRole('TANGAN_KANAN'), 1500);

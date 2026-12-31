@@ -25,6 +25,11 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Strip internal reference uploads so they are never deployed publicly
+          const leakedUploadsDir = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(leakedUploadsDir)) {
+            fs.rmSync(leakedUploadsDir, {recursive: true, force: true});
+          }
         },
       },
     ],

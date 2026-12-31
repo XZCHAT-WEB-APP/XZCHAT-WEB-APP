@@ -87,6 +87,7 @@ interface StoryComposerProps {
     musicTitle?: string;
     customAudioFile?: File | null;
     replaceVideoAudio: boolean;
+    onProgress?: (percent: number) => void;
   }) => Promise<StoryPublishResult>;
 }
 
@@ -102,6 +103,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
   const [replaceVideoAudio, setReplaceVideoAudio] = useState(true);
   const [previewingAudio, setPreviewingAudio] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
 
   const playerRef = useRef<StoryMusicPlayer | null>(null);
@@ -132,6 +134,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
       setCustomAudioUrl('');
       setReplaceVideoAudio(true);
       setBusy(false);
+      setUploadProgress(0);
       setErrorMsg('');
     }
   }, [open]);
@@ -200,6 +203,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
       return;
     }
     setBusy(true);
+    setUploadProgress(2);
     setErrorMsg('');
     stopPreviewAudio();
     try {
@@ -216,6 +220,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
             : track?.title,
         customAudioFile,
         replaceVideoAudio: mediaType === 'video' && hasMusic ? replaceVideoAudio : false,
+        onProgress: (pct) => setUploadProgress(Math.max(2, Math.min(100, Math.round(pct)))),
       });
       if (res.ok) {
         onClose();
@@ -226,6 +231,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
       setErrorMsg(err instanceof Error ? err.message : 'Terjadi kesalahan saat mengunggah Story.');
     } finally {
       setBusy(false);
+      setUploadProgress(0);
     }
   };
 
@@ -296,7 +302,7 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
               </div>
               <div className="text-center">
                 <div className="text-[15px] font-extrabold">Pilih Foto atau Video</div>
-                <div className="text-[12px] text-emerald-200/75 mt-1">Mendukung caption, 12 filter & musik</div>
+                <div className="text-[12px] text-emerald-200/75 mt-1">Maks. 300 MB · Caption, 12 filter & musik</div>
               </div>
             </button>
           )}
@@ -508,16 +514,25 @@ export const StoryComposerModal: React.FC<StoryComposerProps> = ({ open, onClose
             type="button"
             disabled={!file || busy}
             onClick={() => void submit()}
-            className="xz-btn-primary w-full min-h-[46px] rounded-2xl text-[14px] font-extrabold mt-auto cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-55"
+            className="xz-btn-primary relative overflow-hidden w-full min-h-[46px] rounded-2xl text-[14px] font-extrabold mt-auto cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-70"
           >
-            {busy ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Mengunggah Story…</span>
-              </>
-            ) : (
-              <span>Bagikan Story (24 Jam)</span>
+            {busy && (
+              <span
+                aria-hidden="true"
+                className="absolute inset-y-0 left-0 bg-white/25 transition-[width] duration-150 ease-out"
+                style={{ width: `${uploadProgress}%` }}
+              />
             )}
+            <span className="relative z-10 inline-flex items-center justify-center gap-2">
+              {busy ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Mengunggah Story… {uploadProgress}%</span>
+                </>
+              ) : (
+                <span>Bagikan Story (24 Jam)</span>
+              )}
+            </span>
           </button>
         </div>
       </div>

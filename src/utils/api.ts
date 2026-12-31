@@ -33,6 +33,16 @@ export class ApiError extends Error {
 // Optional external API base URL (set VITE_API_BASE_URL when deploying frontend to Cloudflare Pages).
 const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
+export function resolveApiUrl(url: string): string {
+  return API_BASE && url.startsWith('/api/') ? `${API_BASE}${url}` : url;
+}
+
+export function getMediaStreamUrl(mediaId: string): string {
+  const cleanId = mediaId.trim();
+  if (!cleanId) return '';
+  return resolveApiUrl(`/api/media/${encodeURIComponent(cleanId)}`);
+}
+
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {}
@@ -46,7 +56,7 @@ export async function apiFetch<T = unknown>(
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
 
-  const targetUrl = API_BASE && url.startsWith('/api/') ? `${API_BASE}${url}` : url;
+  const targetUrl = resolveApiUrl(url);
   const res = await fetch(targetUrl, {
     ...options,
     headers,
@@ -82,18 +92,6 @@ export async function apiFetch<T = unknown>(
   return data as T;
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const res = typeof reader.result === 'string' ? reader.result : '';
-      resolve(res);
-    };
-    reader.onerror = () => reject(new Error('Gagal membaca berkas.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 export interface UploadedMediaResult {
   ok: boolean;
   mediaId: string;
@@ -102,23 +100,107 @@ export interface UploadedMediaResult {
   size: number;
 }
 
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB raw binary chunks (supports up to 300 MB safely)
+
 export async function uploadMediaBlob(params: {
   blob: Blob;
   name: string;
   mime: string;
   recipientId?: string;
   groupId?: string;
+  onProgress?: (percent: number) => void;
 }): Promise<UploadedMediaResult> {
-  const dataBase64 = await blobToBase64(params.blob);
-  return apiFetch<UploadedMediaResult>('/api/media/upload', {
+  const { blob, name, mime, recipientId, groupId, onProgress } = params;
+  if (blob.size <= 0) {
+    throw new ApiError('Berkas media kosong.', 400);
+  }
+  onProgress?.(2);
+
+  // Step 1: Initialize chunked binary upload session (zero giant base64 strings in RAM)
+  const initRes = await apiFetch<{
+    ok: boolean;
+    mediaId: string;
+    chunkSize?: number;
+    totalChunks: number;
+  }>('/api/media/init', {
     method: 'POST',
     body: JSON.stringify({
-      dataBase64,
-      name: params.name,
-      mime: params.mime,
-      ...(params.groupId ? { groupId: params.groupId } : { recipientId: params.recipientId }),
+      name,
+      mime,
+      totalSize: blob.size,
+      chunkSize: DEFAULT_CHUNK_BYTES,
+      ...(groupId ? { groupId } : { recipientId }),
     }),
   });
+
+  const mediaId = initRes.mediaId;
+  const chunkSize =
+    typeof initRes.chunkSize === 'number' && initRes.chunkSize >= 64 * 1024
+      ? initRes.chunkSize
+      : DEFAULT_CHUNK_BYTES;
+  const totalChunks = Math.max(1, Math.ceil(blob.size / chunkSize));
+
+  // Step 2: Upload each raw binary slice sequentially with retry for transient drops
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * chunkSize;
+    const end = Math.min(blob.size, start + chunkSize);
+    const slice = blob.slice(start, end);
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const headers = new Headers({
+          'Content-Type': 'application/octet-stream',
+          'X-Requested-With': 'XMLHttpRequest',
+        });
+        if (memoryToken) {
+          headers.set('Authorization', `Bearer ${memoryToken}`);
+        }
+        const chunkUrl = resolveApiUrl(`/api/media/${encodeURIComponent(mediaId)}/chunk/${i}`);
+        const res = await fetch(chunkUrl, {
+          method: 'PUT',
+          headers,
+          body: slice,
+          credentials: 'include',
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const json = (ct.includes('application/json') ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
+        if (!res.ok) {
+          if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
+            unauthorizedFired = true;
+            clearAuthToken();
+            onUnauthorizedCb();
+          }
+          throw new ApiError(
+            typeof json.error === 'string' ? json.error : `Gagal mengunggah bagian ${i + 1}/${totalChunks}.`,
+            res.status,
+            json
+          );
+        }
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          throw err;
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+    const pct = Math.min(96, Math.round(((i + 1) / totalChunks) * 94) + 2);
+    onProgress?.(pct);
+  }
+
+  // Step 3: Finalize upload (server verifies byte count & magic bytes)
+  const done = await apiFetch<UploadedMediaResult>(
+    `/api/media/${encodeURIComponent(mediaId)}/complete`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ totalSize: blob.size }),
+    }
+  );
+  onProgress?.(100);
+  return done;
 }
 
 export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
@@ -129,8 +211,7 @@ export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
-  const url = `/api/media/${encodeURIComponent(cleanId)}`;
-  const targetUrl = API_BASE ? `${API_BASE}${url}` : url;
+  const targetUrl = resolveApiUrl(`/api/media/${encodeURIComponent(cleanId)}`);
   const res = await fetch(targetUrl, {
     method: 'GET',
     headers,
@@ -147,4 +228,3 @@ export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
   const blob = await res.blob();
   return blob.size > 0 ? blob : null;
 }
-
