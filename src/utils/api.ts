@@ -1,6 +1,9 @@
+import type { BanInfo } from '../types/xzchat';
+
 // In-memory Bearer token store (avoids localStorage token storage).
 let memoryToken = '';
 let onUnauthorizedCb: (() => void) | null = null;
+let onBannedCb: ((ban: BanInfo) => void) | null = null;
 let unauthorizedFired = false;
 
 export function setAuthToken(token: string): void {
@@ -18,6 +21,33 @@ export function clearAuthToken(): void {
 
 export function setUnauthorizedHandler(cb: (() => void) | null): void {
   onUnauthorizedCb = cb;
+}
+
+export function setBannedHandler(cb: ((ban: BanInfo) => void) | null): void {
+  onBannedCb = cb;
+}
+
+function maybeTriggerBanned(status: number, data: Record<string, unknown>): boolean {
+  if (status === 403 && data && data.banned === true) {
+    const rawBan = (data.ban || {}) as Record<string, unknown>;
+    const banUntil = typeof rawBan.banUntil === 'number' ? rawBan.banUntil : -1;
+    const permanent =
+      typeof rawBan.permanent === 'boolean' ? rawBan.permanent : banUntil === -1;
+    const banInfo: BanInfo = {
+      permanent,
+      banUntil,
+      banReason:
+        typeof rawBan.banReason === 'string' && rawBan.banReason.trim()
+          ? rawBan.banReason.trim()
+          : typeof data.error === 'string'
+            ? data.error
+            : 'Melanggar Ketentuan Layanan XZChat.',
+      bannedAt: typeof rawBan.bannedAt === 'number' ? rawBan.bannedAt : null,
+    };
+    onBannedCb?.(banInfo);
+    return true;
+  }
+  return false;
 }
 
 export class ApiError extends Error {
@@ -67,6 +97,7 @@ export async function apiFetch<T = unknown>(
   const isJson = contentType.includes('application/json');
   const data = (isJson ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
   if (!res.ok) {
+    maybeTriggerBanned(res.status, data);
     if (res.status === 401 && !url.startsWith('/api/auth/') && onUnauthorizedCb && !unauthorizedFired) {
       unauthorizedFired = true;
       clearAuthToken();
@@ -166,6 +197,7 @@ export async function uploadMediaBlob(params: {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const json = (ct.includes('application/json') ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
         if (!res.ok) {
+          maybeTriggerBanned(res.status, json);
           if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
             unauthorizedFired = true;
             clearAuthToken();
@@ -218,6 +250,10 @@ export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
     credentials: 'include',
   });
   if (!res.ok) {
+    if (res.status === 403) {
+      const errJson = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      maybeTriggerBanned(res.status, errJson);
+    }
     if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
       unauthorizedFired = true;
       clearAuthToken();

@@ -26,7 +26,7 @@ const ROLE_LIMITS = {
   OWNER: -1, // Unlimited
   TANGAN_KANAN: 300,
   TANGAN_KIRI: 300,
-  MEMBER: 150,
+  MEMBER: 30,
 };
 
 const ROLE_LABELS = {
@@ -110,11 +110,20 @@ function isUserBanned(u) {
   if (u.banUntil === -1) return true;
   return u.banUntil > Date.now();
 }
+function buildBanInfo(u) {
+  const permanent = u.banUntil === -1;
+  return {
+    permanent,
+    banUntil: typeof u.banUntil === 'number' ? u.banUntil : -1,
+    banReason: u.banReason || 'Melanggar Ketentuan Layanan XZChat.',
+    bannedAt: typeof u.bannedAt === 'number' ? u.bannedAt : Date.now(),
+  };
+}
 function formatBanError(u) {
   const reasonPart = u.banReason ? ` Alasan: ${u.banReason}` : '';
-  if (u.banUntil === -1) return `Akun Anda telah diban permanen oleh Owner.${reasonPart}`;
+  if (u.banUntil === -1) return `Akun ini tidak bisa menggunakan XZChat (ban permanen).${reasonPart}`;
   const untilStr = u.banUntil ? new Date(u.banUntil).toLocaleString('id-ID') : '';
-  return `Akun Anda sedang diban hingga ${untilStr}.${reasonPart}`;
+  return `Akun dalam peninjauan sementara hingga ${untilStr}.${reasonPart}`;
 }
 
 function canUseAvatarFrame(role, frameId) {
@@ -354,7 +363,8 @@ async function getSigningSecret(env) {
 }
 
 function todayKey() {
-  return new Date().toISOString().slice(0, 10);
+  const wib = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  return wib.toISOString().slice(0, 10);
 }
 
 function cleanText(raw, maxLen) {
@@ -706,9 +716,10 @@ async function getUser(kv, id) {
 
 async function serializeUser(kv, u) {
   const today = todayKey();
-  const limit = ROLE_LIMITS[u.role] ?? 150;
+  const limit = ROLE_LIMITS[u.role] ?? 30;
   const unlimited = u.role === 'OWNER' || limit === -1;
   const used = parseInt((await kv.get(`quota_usr_${u.id}_${today}`)) || '0', 10);
+  const banned = isUserBanned(u);
   return {
     id: u.id,
     name: u.displayName || u.name || u.username,
@@ -723,8 +734,9 @@ async function serializeUser(kv, u) {
     isUnlimited: unlimited,
     provider: u.provider || 'local',
     blockedIds: Array.isArray(u.blockedIds) ? u.blockedIds : [],
-    banUntil: isUserBanned(u) ? u.banUntil : null,
-    banReason: isUserBanned(u) ? u.banReason : undefined,
+    banUntil: banned ? u.banUntil : null,
+    banReason: banned ? u.banReason : undefined,
+    bannedAt: banned ? (u.bannedAt ?? null) : null,
   };
 }
 
@@ -1120,6 +1132,13 @@ export default {
         if (!sess) {
           return jsonRes({ authenticated: false, user: null }, 200, cors);
         }
+        if (isUserBanned(sess.user)) {
+          return jsonRes(
+            { authenticated: false, banned: true, ban: buildBanInfo(sess.user), user: null },
+            200,
+            cors
+          );
+        }
         return jsonRes(
           { authenticated: true, user: await serializeUser(env.LIMIT_KV, sess.user) },
           200,
@@ -1195,7 +1214,11 @@ export default {
           return jsonRes({ error: 'Nama pengguna atau kata sandi salah.' }, 401, cors);
         }
         if (isUserBanned(user)) {
-          return jsonRes({ error: formatBanError(user), banned: true }, 403, cors);
+          return jsonRes(
+            { error: formatBanError(user), banned: true, ban: buildBanInfo(user) },
+            403,
+            cors
+          );
         }
         user.lastLoginAt = Date.now();
         await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
@@ -1321,7 +1344,11 @@ export default {
         }
         await clearKvAuthFailures(env.LIMIT_KV, 'team', ip);
         if (isUserBanned(user)) {
-          return jsonRes({ error: formatBanError(user), banned: true }, 403, cors);
+          return jsonRes(
+            { error: formatBanError(user), banned: true, ban: buildBanInfo(user) },
+            403,
+            cors
+          );
         }
         user.lastLoginAt = Date.now();
         await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
@@ -1411,9 +1438,11 @@ export default {
         return jsonRes({ error: 'Sesi berakhir. Silakan masuk kembali.' }, 401, cors);
       }
       if (isUserBanned(sess.user)) {
-        return jsonRes({ error: formatBanError(sess.user), banned: true }, 403, cors, {
-          'Set-Cookie': sessionCookieHeader('', 0),
-        });
+        return jsonRes(
+          { error: formatBanError(sess.user), banned: true, ban: buildBanInfo(sess.user) },
+          403,
+          cors
+        );
       }
       // Strict CSRF guard on cookie-authenticated mutations
       const usedBearer = (request.headers.get('Authorization') || '').startsWith('Bearer ');
@@ -1707,8 +1736,9 @@ export default {
         else banUntil = Date.now() + val * 86_400_000;
 
         target.banUntil = banUntil;
-        target.banReason = cleanText(body.reason, 160) || 'Melanggar aturan XZChat.';
+        target.banReason = cleanText(body.reason, 160) || 'Melanggar Ketentuan Layanan XZChat.';
         target.bannedBy = user.id;
+        target.bannedAt = Date.now();
         await env.LIMIT_KV.put(`usr_${target.id}`, JSON.stringify(target));
         return jsonRes(
           {
@@ -1720,6 +1750,7 @@ export default {
               role: target.role,
               banUntil: target.banUntil,
               banReason: target.banReason,
+              bannedAt: target.bannedAt,
             },
           },
           200,
@@ -1742,6 +1773,7 @@ export default {
               u.banUntil = null;
               delete u.banReason;
               delete u.bannedBy;
+              delete u.bannedAt;
               await env.LIMIT_KV.put(k.name, JSON.stringify(u));
               unbannedIds.push(u.id);
             }
@@ -1762,6 +1794,7 @@ export default {
               u.banUntil = null;
               delete u.banReason;
               delete u.bannedBy;
+              delete u.bannedAt;
               await env.LIMIT_KV.put(`usr_${u.id}`, JSON.stringify(u));
               unbannedIds.push(u.id);
             }
@@ -2922,7 +2955,7 @@ export default {
         const message = cleanText(body.message, maxLen);
         const today = todayKey();
         const quotaKey = `quota_usr_${user.id}_${today}`;
-        const limit = ROLE_LIMITS[user.role] ?? 150;
+        const limit = ROLE_LIMITS[user.role] ?? 30;
         const unlimited = user.role === 'OWNER' || limit === -1;
         const used = parseInt((await env.LIMIT_KV.get(quotaKey)) || '0', 10);
 

@@ -250,10 +250,14 @@ export function ChatWorkspace({
   const [storyMediaUrls, setStoryMediaUrls] = useState<Record<string, string>>({});
   const [botThinkingGroupId, setBotThinkingGroupId] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
-  const [incomingCallSignal, setIncomingCallSignal] = useState<{
-    fromId: string;
-    signal: CallSignalData;
-  } | null>(null);
+  const [callSignalQueue, setCallSignalQueue] = useState<
+    Array<{ fromId: string; signal: CallSignalData }>
+  >([]);
+  const activeCallRef = useRef<ActiveCallSession | null>(null);
+  const endedCallIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
   const [stickerOpen, setStickerOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [shareContactOpen, setShareContactOpen] = useState(false);
@@ -434,45 +438,63 @@ export function ChatWorkspace({
       for (const ev of events) {
         if (ev.p2pType === 'call_signal' && ev.callSignal) {
           const sig = ev.callSignal;
+          if (endedCallIdsRef.current.has(sig.callId)) {
+            continue;
+          }
           if (sig.signalType === 'offer' && sig.sdp) {
             const incomingGroupId = sig.groupId || (ev.isGroup ? ev.groupId : undefined);
+            const sendRingingAck = () => {
+              void apiFetch('/api/calls/signal', {
+                method: 'POST',
+                body: JSON.stringify({
+                  targetId: ev.fromId,
+                  ...(incomingGroupId ? { groupId: incomingGroupId } : {}),
+                  callId: sig.callId,
+                  kind: sig.kind,
+                  signalType: 'ringing',
+                }),
+              }).catch(() => {});
+            };
+            const currCall = activeCallRef.current;
             if (incomingGroupId) {
-              const grp = groupsRef.current.find((g) => g.groupId === incomingGroupId);
-              const memberNames: Record<string, string> = {};
-              if (grp) {
-                for (const mid of grp.members) {
-                  if (mid === user.id) memberNames[mid] = user.name;
-                  else if (TEAM_META[mid]) memberNames[mid] = TEAM_META[mid].name;
-                  else {
-                    const saved = contactsRef.current.find((c) => c.contactId === mid);
-                    memberNames[mid] = saved?.alias || `ID ${mid}`;
+              if (currCall && currCall.callId === sig.callId && currCall.isGroup) {
+                setCallSignalQueue((q) => [...q, { fromId: ev.fromId, signal: sig }]);
+              } else if (!currCall || currCall.callId === sig.callId) {
+                const grp = groupsRef.current.find((g) => g.groupId === incomingGroupId);
+                const memberNames: Record<string, string> = {};
+                if (grp) {
+                  for (const mid of grp.members) {
+                    if (mid === user.id) memberNames[mid] = user.name;
+                    else if (TEAM_META[mid]) memberNames[mid] = TEAM_META[mid].name;
+                    else {
+                      const saved = contactsRef.current.find((c) => c.contactId === mid);
+                      memberNames[mid] = saved?.alias || `ID ${mid}`;
+                    }
                   }
                 }
+                if (!currCall) sendRingingAck();
+                setActiveCall((curr) => {
+                  if (curr && curr.callId !== sig.callId) return curr;
+                  return curr ?? {
+                    callId: sig.callId,
+                    peerId: incomingGroupId,
+                    peerName: grp?.name || ev.groupName || 'Grup',
+                    kind: sig.kind,
+                    direction: 'incoming',
+                    remoteOfferSdp: sig.sdp,
+                    isGroup: true,
+                    groupId: incomingGroupId,
+                    fromId: ev.fromId,
+                    memberIds: grp ? grp.members.filter((m) => m !== SYSTEM_BOT_ID && m !== user.id) : [ev.fromId],
+                    memberNames,
+                  };
+                });
               }
-              setActiveCall((curr) => {
-                if (curr && curr.callId === sig.callId && curr.isGroup) {
-                  setIncomingCallSignal({ fromId: ev.fromId, signal: sig });
-                  return curr;
-                }
-                if (curr && curr.callId !== sig.callId) return curr;
-                return {
-                  callId: sig.callId,
-                  peerId: incomingGroupId,
-                  peerName: grp?.name || ev.groupName || 'Grup',
-                  kind: sig.kind,
-                  direction: 'incoming',
-                  remoteOfferSdp: sig.sdp,
-                  isGroup: true,
-                  groupId: incomingGroupId,
-                  fromId: ev.fromId,
-                  memberIds: grp ? grp.members.filter((m) => m !== SYSTEM_BOT_ID && m !== user.id) : [ev.fromId],
-                  memberNames,
-                };
-              });
-            } else {
+            } else if (!currCall || currCall.callId === sig.callId) {
+              if (!currCall) sendRingingAck();
               setActiveCall((curr) => {
                 if (curr && curr.callId !== sig.callId) return curr;
-                return {
+                return curr ?? {
                   callId: sig.callId,
                   peerId: ev.fromId,
                   peerName: TEAM_META[ev.fromId]?.name || `ID ${ev.fromId}`,
@@ -486,7 +508,7 @@ export function ChatWorkspace({
               });
             }
           } else {
-            setIncomingCallSignal({ fromId: ev.fromId, signal: sig });
+            setCallSignalQueue((q) => [...q, { fromId: ev.fromId, signal: sig }]);
           }
           continue;
         }
@@ -681,8 +703,25 @@ export function ChatWorkspace({
   // Sync incoming relay messages, groups & ephemeral typing status periodically
   useEffect(() => {
     let active = true;
+    let pollTimer: number | null = null;
+    let inFlight = false;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      const delay = activeCallRef.current ? 1200 : 2000;
+      pollTimer = window.setTimeout(() => {
+        void syncNow();
+      }, delay);
+    };
+
     const syncNow = async () => {
-      if (document.hidden || !active) return;
+      if (!active || inFlight) return;
+      if (document.hidden && !activeCallRef.current) {
+        scheduleNext();
+        return;
+      }
+      inFlight = true;
       try {
         const peerParam = encodeURIComponent(currentPeerRef.current || '');
         const res = await apiFetch<{
@@ -717,13 +756,25 @@ export function ChatWorkspace({
         }
       } catch {
         // silent offline resilience
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
     };
+
+    const handleVisibility = () => {
+      if (!document.hidden && active) {
+        if (pollTimer !== null) window.clearTimeout(pollTimer);
+        void syncNow();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
     void syncNow();
-    const timer = window.setInterval(syncNow, 3000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
       if (typingClearTimerRef.current !== null) {
         window.clearTimeout(typingClearTimerRef.current);
       }
@@ -1159,7 +1210,37 @@ export function ChatWorkspace({
         ok: true,
       });
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Gagal menghubungi XZURE AI.');
+      if (err instanceof ApiError && err.data?.banned) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 429 && err.data) {
+        onUserUpdate({
+          ...user,
+          remainingToday:
+            typeof err.data.remainingToday === 'number'
+              ? err.data.remainingToday
+              : 0,
+          dailyLimit:
+            typeof err.data.dailyLimit === 'number'
+              ? err.data.dailyLimit
+              : user.dailyLimit,
+        });
+      }
+      const errText =
+        err instanceof ApiError && err.message
+          ? err.message
+          : lang === 'en'
+            ? 'Failed to reach XZURE AI. Please try again.'
+            : 'Gagal menghubungi XZURE AI. Silakan coba lagi.';
+      showToast(errText);
+      appendMessage(BOT_ID, {
+        id: generateUid('ai_err'),
+        kind: 'text',
+        text: `⚠️ ${errText}`,
+        at: Date.now(),
+        mine: false,
+        ok: true,
+      });
     } finally {
       setAiBusy(false);
     }
@@ -3783,8 +3864,8 @@ export function ChatWorkspace({
         currentUserId={user.id}
         currentUserName={user.name}
         currentUserFrame={resolveEffectiveAvatarFrame(user.role, user.avatarFrame)}
-        incomingSignal={incomingCallSignal}
-        onSignalConsumed={() => setIncomingCallSignal(null)}
+        incomingSignal={callSignalQueue[0] || null}
+        onSignalConsumed={() => setCallSignalQueue((q) => q.slice(1))}
         lang={lang}
         onSendSignal={async (payload) => {
           try {
@@ -3792,13 +3873,24 @@ export function ChatWorkspace({
               method: 'POST',
               body: JSON.stringify(payload),
             });
-          } catch {
-            // ignore transient network drop during ICE exchange
+          } catch (err) {
+            if (payload.signalType === 'ice' || payload.signalType === 'ringing') {
+              return;
+            }
+            throw err;
           }
         }}
         onEnd={(note) => {
+          const endedId = activeCallRef.current?.callId;
+          if (endedId) {
+            endedCallIdsRef.current.add(endedId);
+            if (endedCallIdsRef.current.size > 30) {
+              const first = endedCallIdsRef.current.values().next().value;
+              if (first) endedCallIdsRef.current.delete(first);
+            }
+          }
           setActiveCall(null);
-          setIncomingCallSignal(null);
+          setCallSignalQueue([]);
           if (note) showToast(note);
         }}
       />

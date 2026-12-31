@@ -49,9 +49,12 @@ interface CallOverlayProps {
 }
 
 const ICE_SERVERS: RTCConfiguration = {
+  iceCandidatePoolSize: 4,
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -148,8 +151,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const pendingIceMapRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const mountedCallIdRef = useRef<string | null>(null);
+  const statusRef = useRef<'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected'>('calling');
+  const ringTimerRef = useRef<number | null>(null);
+  const ringCtxRef = useRef<AudioContext | null>(null);
+  const audioOnlyFallbackRef = useRef(false);
 
-  const [status, setStatus] = useState<'ringing' | 'calling' | 'connecting' | 'connected'>('calling');
+  const [status, setStatusState] = useState<'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected'>('calling');
+  const setStatus = (s: 'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected') => {
+    statusRef.current = s;
+    setStatusState(s);
+  };
   const [elapsed, setElapsed] = useState(0);
   const [muted, setMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
@@ -158,7 +169,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [localReady, setLocalReady] = useState(false);
 
+  const stopRingtone = () => {
+    if (ringTimerRef.current !== null) {
+      window.clearInterval(ringTimerRef.current);
+      ringTimerRef.current = null;
+    }
+    if (ringCtxRef.current) {
+      void ringCtxRef.current.close().catch(() => {});
+      ringCtxRef.current = null;
+    }
+  };
+
   const cleanupAll = () => {
+    stopRingtone();
     pcsRef.current.forEach((pc) => {
       try {
         pc.close();
@@ -178,12 +201,21 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       localStreamRef.current = null;
     }
     pendingIceMapRef.current.clear();
+    audioOnlyFallbackRef.current = false;
     setRemoteStreams({});
     setLocalReady(false);
   };
 
   const ensureLocalMedia = async (kind: 'voice' | 'video', facingMode: 'user' | 'environment') => {
     if (localStreamRef.current) return localStreamRef.current;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMediaError(
+        lang === 'en'
+          ? 'Browser does not support microphone/camera calls on this page (use HTTPS).'
+          : 'Browser tidak mendukung panggilan suara/video di halaman ini (pastikan menggunakan HTTPS).'
+      );
+      return null;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -197,6 +229,24 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       setMediaError('');
       return stream;
     } catch {
+      // Fallback: if video camera is busy/missing (common when testing 2 tabs), connect audio-only
+      if (kind === 'video') {
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          localStreamRef.current = audioStream;
+          audioOnlyFallbackRef.current = true;
+          setCamOff(true);
+          setLocalReady(true);
+          setMediaError(
+            lang === 'en'
+              ? 'Camera unavailable — connected with audio only.'
+              : 'Kamera tidak tersedia — tersambung dengan suara saja.'
+          );
+          return audioStream;
+        } catch {
+          // fall through to full error
+        }
+      }
       setMediaError(
         lang === 'en'
           ? 'Could not access microphone/camera. Please allow device permissions.'
@@ -311,6 +361,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         return;
       }
 
+      let sentCount = 0;
+      let lastSendErr = '';
       for (const tid of targets) {
         try {
           const pc = createPeerConnection(call, tid, stream);
@@ -324,9 +376,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             signalType: 'offer',
             sdp: offer.sdp,
           });
-        } catch {
-          // continue ringing remaining members
+          sentCount++;
+        } catch (err) {
+          lastSendErr = err instanceof Error ? err.message : '';
         }
+      }
+      if (sentCount === 0) {
+        cleanupAll();
+        onEnd(
+          lastSendErr ||
+            (lang === 'en'
+              ? 'Could not reach recipient. Try again.'
+              : 'Gagal menghubungi penerima. Coba lagi.')
+        );
       }
     })();
 
@@ -335,15 +397,88 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     };
   }, [call?.callId]);
 
-  // Handle remote WebRTC signaling updates (both 1:1 & group mesh)
+  // Subtle Web Audio ringtone (incoming) & ringback tone (outgoing)
+  useEffect(() => {
+    stopRingtone();
+    if (!call) return;
+    if (status !== 'ringing' && status !== 'calling' && status !== 'ringing_remote') return;
+    try {
+      const AC =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      ringCtxRef.current = ctx;
+      const beep = () => {
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(status === 'ringing' ? 520 : 440, now);
+        if (status === 'ringing') {
+          osc.frequency.setValueAtTime(660, now + 0.16);
+        }
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(status === 'ringing' ? 0.08 : 0.035, now + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.4);
+      };
+      beep();
+      ringTimerRef.current = window.setInterval(beep, status === 'ringing' ? 1800 : 2800);
+    } catch {
+      // autoplay policy may block until interaction
+    }
+    return () => stopRingtone();
+  }, [call?.callId, status]);
+
+  // Auto-timeout unanswered outgoing calls after 45s instead of hanging forever
+  useEffect(() => {
+    if (!call || (status !== 'calling' && status !== 'ringing_remote')) return;
+    const timeoutId = window.setTimeout(() => {
+      if (statusRef.current === 'calling' || statusRef.current === 'ringing_remote') {
+        const targets = call.isGroup
+          ? (call.memberIds || []).filter((id) => id !== currentUserId && id !== '0')
+          : [call.peerId];
+        for (const tid of targets) {
+          void onSendSignal({
+            targetId: tid,
+            ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+            callId: call.callId,
+            kind: call.kind,
+            signalType: 'hangup',
+          }).catch(() => {});
+        }
+        cleanupAll();
+        onEnd(lang === 'en' ? 'No answer.' : 'Tidak ada jawaban.');
+      }
+    }, 45_000);
+    return () => window.clearTimeout(timeoutId);
+  }, [call?.callId, status]);
+
+  // Handle remote WebRTC signaling updates strictly in FIFO order (both 1:1 & group mesh)
   useEffect(() => {
     if (!call || !incomingSignal) return;
     const { fromId, signal } = incomingSignal;
-    if (signal.callId !== call.callId) return;
-    if (!call.isGroup && fromId !== call.peerId) return;
+    if (signal.callId !== call.callId || (!call.isGroup && fromId !== call.peerId)) {
+      onSignalConsumed();
+      return;
+    }
 
     void (async () => {
       try {
+        if (signal.signalType === 'ringing') {
+          if (statusRef.current === 'calling') {
+            setStatus('ringing_remote');
+          }
+          return;
+        }
+
         if (signal.signalType === 'reject' || signal.signalType === 'hangup') {
           if (call.isGroup) {
             const pc = pcsRef.current.get(fromId);
@@ -375,7 +510,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           return;
         }
 
-        if (signal.signalType === 'offer' && signal.sdp && status !== 'ringing') {
+        if (signal.signalType === 'offer' && signal.sdp && statusRef.current !== 'ringing') {
           const stream = await ensureLocalMedia(call.kind, facing);
           if (!stream) return;
           const pc = createPeerConnection(call, fromId, stream);
@@ -421,11 +556,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             pendingIceMapRef.current.set(fromId, list);
           }
         }
+      } catch {
+        // ignore malformed transient signal
       } finally {
         onSignalConsumed();
       }
     })();
-  }, [incomingSignal, call, status]);
+  }, [incomingSignal, call]);
 
   // Call timer
   useEffect(() => {
@@ -566,11 +703,15 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         ? lang === 'en'
           ? 'Calling…'
           : 'Memanggil…'
-        : status === 'connecting'
+        : status === 'ringing_remote'
           ? lang === 'en'
-            ? 'Connecting encrypted stream…'
-            : 'Menyambungkan saluran terenkripsi…'
-          : formatDuration(elapsed);
+            ? 'Ringing…'
+            : 'Berdering…'
+          : status === 'connecting'
+            ? lang === 'en'
+              ? 'Connecting encrypted stream…'
+              : 'Menyambungkan saluran terenkripsi…'
+            : formatDuration(elapsed);
 
   const remoteEntries = Object.entries(remoteStreams);
   const groupMemberTargets = call.isGroup

@@ -371,7 +371,7 @@ export const ROLE_LIMITS: Record<TeamRole, number> = {
   OWNER: -1, // Unlimited (∞)
   TANGAN_KANAN: 300,
   TANGAN_KIRI: 300,
-  MEMBER: 150,
+  MEMBER: 30,
 };
 
 export function isUnlimitedQuota(role?: TeamRole | null, dailyLimit?: number): boolean {
@@ -494,7 +494,7 @@ export function sanitizeModelId(value: string | undefined | null): AiModelId {
 }
 
 export function getRoleDailyLimit(role: TeamRole): number {
-  return ROLE_LIMITS[role] ?? 150;
+  return ROLE_LIMITS[role] ?? 30;
 }
 
 /**

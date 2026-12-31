@@ -88,6 +88,13 @@ export interface StoryItem {
   viewedBy?: string[];
 }
 
+export interface BanInfo {
+  permanent: boolean;
+  banUntil: number; // -1 for permanent ban, otherwise epoch ms
+  banReason: string;
+  bannedAt?: number | null;
+}
+
 export interface UserProfile {
   id: string;
   name: string;
@@ -104,6 +111,7 @@ export interface UserProfile {
   blockedIds?: string[];
   banUntil?: number | null;
   banReason?: string;
+  bannedAt?: number | null;
 }
 
 export interface PublicContactResult {

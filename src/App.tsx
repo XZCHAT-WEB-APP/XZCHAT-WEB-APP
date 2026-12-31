@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react';
-import type { AppLang, ClientConfig, UserProfile } from './types/xzchat';
+import { useCallback, useEffect, useState } from 'react';
+import type { AppLang, BanInfo, ClientConfig, UserProfile } from './types/xzchat';
 import { AI_MODELS, WHATSAPP_CHANNEL_URL } from './utils/chatLogic';
 import { resolveDefaultLanguage, saveManualLanguage } from './utils/i18n';
-import { apiFetch, clearAuthToken, setUnauthorizedHandler } from './utils/api';
+import {
+  apiFetch,
+  clearAuthToken,
+  setBannedHandler,
+  setUnauthorizedHandler,
+} from './utils/api';
 import { AuthScreen } from './components/AuthScreen';
+import { BannedScreen } from './components/BannedScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { SkyBackdrop } from './components/SkyBackdrop';
 import { XZLogo } from './components/BrandMark';
@@ -16,9 +22,17 @@ const FALLBACK_CONFIG: ClientConfig = {
   teamClaimAvailable: { owner: true, kanan: true, kiri: true },
 };
 
+interface SessionResponse {
+  authenticated: boolean;
+  banned?: boolean;
+  ban?: BanInfo;
+  user: UserProfile | null;
+}
+
 export default function App() {
   const [config, setConfig] = useState<ClientConfig>(FALLBACK_CONFIG);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [banInfo, setBanInfo] = useState<BanInfo | null>(null);
   const [lang, setLang] = useState<AppLang>(() => resolveDefaultLanguage(null));
   const [booting, setBooting] = useState(true);
 
@@ -58,8 +72,13 @@ export default function App() {
       }
 
       try {
-        const sess = await apiFetch<{ authenticated: boolean; user: UserProfile | null }>('/api/auth/session');
-        if (!cancelled && sess.authenticated && sess.user) {
+        const sess = await apiFetch<SessionResponse>('/api/auth/session');
+        if (cancelled) return;
+        if (sess.banned && sess.ban) {
+          setUser(null);
+          setBanInfo(sess.ban);
+        } else if (sess.authenticated && sess.user) {
+          setBanInfo(null);
           setUser(sess.user);
           setLang(resolveDefaultLanguage(sess.user.role));
         }
@@ -71,16 +90,27 @@ export default function App() {
     })();
 
     setUnauthorizedHandler(() => {
-      if (!cancelled) setUser(null);
+      if (!cancelled) {
+        setUser(null);
+      }
+    });
+
+    setBannedHandler((ban) => {
+      if (!cancelled) {
+        setUser(null);
+        setBanInfo(ban);
+      }
     });
 
     return () => {
       cancelled = true;
       setUnauthorizedHandler(null);
+      setBannedHandler(null);
     };
   }, []);
 
   const handleAuthenticated = (authedUser: UserProfile) => {
+    setBanInfo(null);
     setUser(authedUser);
     setLang(resolveDefaultLanguage(authedUser.role));
   };
@@ -98,7 +128,30 @@ export default function App() {
     }
     clearAuthToken();
     setUser(null);
+    setBanInfo(null);
   };
+
+  const handleCheckBanStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const sess = await apiFetch<SessionResponse>('/api/auth/session');
+      if (sess.banned && sess.ban) {
+        setBanInfo(sess.ban);
+        return false;
+      }
+      if (sess.authenticated && sess.user) {
+        setBanInfo(null);
+        setUser(sess.user);
+        setLang(resolveDefaultLanguage(sess.user.role));
+        return true;
+      }
+      // Session expired or cleared while banned — return cleanly to login screen
+      setBanInfo(null);
+      setUser(null);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
 
   return (
     <div className="relative h-dvh w-full overflow-hidden">
@@ -111,6 +164,13 @@ export default function App() {
             <div className="text-[15px] font-bold text-[var(--ink)]">Menyiapkan XZChat…</div>
           </div>
         </div>
+      ) : banInfo ? (
+        <BannedScreen
+          ban={banInfo}
+          lang={lang}
+          onCheckStatus={handleCheckBanStatus}
+          onLogout={() => void handleLogout()}
+        />
       ) : user ? (
         <ChatWorkspace
           user={user}

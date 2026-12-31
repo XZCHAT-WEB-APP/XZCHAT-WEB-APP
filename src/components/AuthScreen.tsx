@@ -83,6 +83,7 @@ export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
             setAuthToken(data.token);
             onAuthenticated(data.user);
           } catch (err) {
+            if (err instanceof ApiError && err.data?.banned) return;
             setError(err instanceof ApiError ? err.message : 'Login Google gagal.');
           } finally {
             setSubmitting(false);
@@ -161,6 +162,7 @@ export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
       setUPw2('');
       onAuthenticated(data.user);
     } catch (err) {
+      if (err instanceof ApiError && err.data?.banned) return;
       setError(err instanceof ApiError ? err.message : 'Gagal masuk ke akun.');
       setCaptchaReset((n) => n + 1);
     } finally {
@@ -245,6 +247,7 @@ export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
       setPortalToken('');
       onAuthenticated(data.user);
     } catch (err) {
+      if (err instanceof ApiError && err.data?.banned) return;
       if (err instanceof ApiError && err.status === 403 && err.data?.needsPortal) {
         setPortalToken('');
       }

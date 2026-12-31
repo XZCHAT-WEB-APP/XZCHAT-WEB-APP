@@ -86,6 +86,7 @@ interface StoredUser {
   banUntil?: number | null;
   banReason?: string;
   bannedBy?: string;
+  bannedAt?: number | null;
 }
 
 interface StoredStory {
@@ -471,7 +472,9 @@ function sanitizeMessageKind(raw: unknown): string {
 }
 
 function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
+  // Consistent WIB (UTC+7) day boundary so Indonesian users reset cleanly at 00:00 WIB
+  const wib = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  return wib.toISOString().slice(0, 10);
 }
 
 function allocateMemberId(): string {
@@ -673,18 +676,29 @@ function isUserBanned(u: StoredUser | undefined): boolean {
   u.banUntil = null;
   u.banReason = undefined;
   u.bannedBy = undefined;
+  u.bannedAt = null;
   return false;
+}
+
+function buildBanInfo(u: StoredUser) {
+  const permanent = u.banUntil === -1;
+  return {
+    permanent,
+    banUntil: typeof u.banUntil === 'number' ? u.banUntil : -1,
+    banReason: u.banReason || 'Melanggar Ketentuan Layanan XZChat.',
+    bannedAt: typeof u.bannedAt === 'number' ? u.bannedAt : Date.now(),
+  };
 }
 
 function formatBanError(u: StoredUser): string {
   const reasonPart = u.banReason ? ` Alasan: ${u.banReason}` : '';
   if (u.banUntil === -1) {
-    return `Akun Anda telah diban permanen oleh Owner.${reasonPart}`;
+    return `Akun ini tidak bisa menggunakan XZChat (ban permanen).${reasonPart}`;
   }
   const untilStr = u.banUntil
     ? new Date(u.banUntil).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })
     : '';
-  return `Akun Anda sedang diban hingga ${untilStr}.${reasonPart}`;
+  return `Akun dalam peninjauan sementara hingga ${untilStr}.${reasonPart}`;
 }
 
 function isHiddenTeamId(id: string): boolean {
@@ -699,9 +713,10 @@ function isBlockedBy(recipientId: string, senderId: string): boolean {
 function serializeUser(u: StoredUser) {
   const today = todayKey();
   pruneStaleQuotas(today);
-  const limit = ROLE_LIMITS[u.role] ?? 150;
+  const limit = ROLE_LIMITS[u.role] ?? 30;
   const unlimited = isUnlimitedQuota(u.role, limit);
   const used = store.quotas[`${u.id}_${today}`] ?? 0;
+  const banned = isUserBanned(u);
   return {
     id: u.id,
     name: u.displayName || u.username,
@@ -716,8 +731,9 @@ function serializeUser(u: StoredUser) {
     isUnlimited: unlimited,
     provider: u.provider,
     blockedIds: Array.isArray(u.blockedIds) ? u.blockedIds : [],
-    banUntil: isUserBanned(u) ? u.banUntil : null,
-    banReason: isUserBanned(u) ? u.banReason : undefined,
+    banUntil: banned ? u.banUntil : null,
+    banReason: banned ? u.banReason : undefined,
+    bannedAt: banned ? (u.bannedAt ?? null) : null,
   };
 }
 
@@ -898,8 +914,11 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     return;
   }
   if (isUserBanned(user)) {
-    clearSessionCookie(res, req);
-    res.status(403).json({ error: formatBanError(user), banned: true });
+    res.status(403).json({
+      error: formatBanError(user),
+      banned: true,
+      ban: buildBanInfo(user),
+    });
     return;
   }
   // Strict CSRF guard for cookie-authenticated mutations
@@ -1155,7 +1174,11 @@ app.post('/api/auth/login', async (req, res) => {
   clearAuthFailures(failKey);
 
   if (isUserBanned(user)) {
-    res.status(403).json({ error: formatBanError(user), banned: true });
+    res.status(403).json({
+      error: formatBanError(user),
+      banned: true,
+      ban: buildBanInfo(user),
+    });
     return;
   }
 
@@ -1286,7 +1309,11 @@ app.post('/api/auth/team-login', async (req, res) => {
   clearAuthFailures(failKey);
 
   if (isUserBanned(user)) {
-    res.status(403).json({ error: formatBanError(user), banned: true });
+    res.status(403).json({
+      error: formatBanError(user),
+      banned: true,
+      ban: buildBanInfo(user),
+    });
     return;
   }
 
@@ -1392,6 +1419,15 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
   if (!user) {
     clearSessionCookie(res, req);
     res.json({ authenticated: false, user: null });
+    return;
+  }
+  if (isUserBanned(user)) {
+    res.json({
+      authenticated: false,
+      banned: true,
+      ban: buildBanInfo(user),
+      user: null,
+    });
     return;
   }
   if (payload.exp - Date.now() < SESSION_RENEW_THRESHOLD_MS) {
@@ -1726,8 +1762,9 @@ app.post('/api/owner/ban', requireAuth, (req: AuthedRequest, res) => {
     banUntil = Date.now() + val * 86_400_000;
   }
   target.banUntil = banUntil;
-  target.banReason = cleanText(body.reason, 160) || 'Melanggar aturan XZChat.';
+  target.banReason = cleanText(body.reason, 160) || 'Melanggar Ketentuan Layanan XZChat.';
   target.bannedBy = req.user!.id;
+  target.bannedAt = Date.now();
   persistStore();
   res.json({
     ok: true,
@@ -1738,6 +1775,7 @@ app.post('/api/owner/ban', requireAuth, (req: AuthedRequest, res) => {
       role: target.role,
       banUntil: target.banUntil,
       banReason: target.banReason,
+      bannedAt: target.bannedAt,
     },
   });
 });
@@ -1757,6 +1795,7 @@ app.post('/api/owner/unban', requireAuth, (req: AuthedRequest, res) => {
         u.banUntil = null;
         u.banReason = undefined;
         u.bannedBy = undefined;
+        u.bannedAt = null;
         unbannedIds.push(u.id);
       }
     }
@@ -1777,6 +1816,7 @@ app.post('/api/owner/unban', requireAuth, (req: AuthedRequest, res) => {
         u.banUntil = null;
         u.banReason = undefined;
         u.bannedBy = undefined;
+        u.bannedAt = null;
         unbannedIds.push(u.id);
       }
     }
@@ -3563,7 +3603,7 @@ app.post('/api/ai/chat', requireAuth, async (req: AuthedRequest, res) => {
   const model = sanitizeModelId(typeof body.model === 'string' ? body.model : DEFAULT_AI_MODEL);
   const today = todayKey();
   const quotaKey = `${user.id}_${today}`;
-  const limit = ROLE_LIMITS[user.role] ?? 150;
+  const limit = ROLE_LIMITS[user.role] ?? 30;
   const unlimited = isUnlimitedQuota(user.role, limit);
   pruneStaleQuotas(today);
   const used = store.quotas[quotaKey] ?? 0;

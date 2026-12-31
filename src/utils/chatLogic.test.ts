@@ -75,20 +75,20 @@ describe('XZChat ID & contact search rules', () => {
 });
 
 describe('XZChat roles, quotas, file cap, and model sanitization', () => {
-  it('enforces role-based daily AI limits (OWNER unlimited, Team 300, Member 150), 50MB cap, and char caps', () => {
+  it('enforces role-based daily AI limits (OWNER unlimited, Team 300, Member 30), 300MB cap, and char caps', () => {
     assert.equal(getRoleDailyLimit('OWNER'), -1);
     assert.equal(getRoleDailyLimit('TANGAN_KANAN'), 300);
     assert.equal(getRoleDailyLimit('TANGAN_KIRI'), 300);
-    assert.equal(getRoleDailyLimit('MEMBER'), 150);
+    assert.equal(getRoleDailyLimit('MEMBER'), 30);
 
     assert.equal(isUnlimitedQuota('OWNER', -1), true);
-    assert.equal(isUnlimitedQuota('OWNER', 150), true);
+    assert.equal(isUnlimitedQuota('OWNER', 30), true);
     assert.equal(isUnlimitedQuota('TANGAN_KANAN', 300), false);
-    assert.equal(isUnlimitedQuota('MEMBER', 150), false);
+    assert.equal(isUnlimitedQuota('MEMBER', 30), false);
 
     assert.equal(formatQuotaDisplay(-1, -1, 'OWNER'), '∞');
     assert.equal(formatQuotaDisplay(250, 300, 'TANGAN_KANAN'), '250/300');
-    assert.equal(formatQuotaDisplay(-5, 150, 'MEMBER'), '0/150');
+    assert.equal(formatQuotaDisplay(-5, 30, 'MEMBER'), '0/30');
 
     assert.equal(MAX_FILE_BYTES, 300 * 1024 * 1024);
     assert.equal(MAX_SERVER_MEDIA_RELAY_BYTES, 300 * 1024 * 1024);
