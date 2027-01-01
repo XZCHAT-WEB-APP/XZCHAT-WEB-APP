@@ -19,6 +19,7 @@ import {
   LogOut,
   MapPin,
   MessageCircle,
+  Mic,
   MoreVertical,
   Paperclip,
   Phone,
@@ -54,6 +55,7 @@ import type {
   StoryItem,
   UserProfile,
 } from '../types/xzchat';
+import { VoiceRecorderBar } from './VoiceRecorderBar';
 import {
   AI_GREETING,
   AI_MODELS,
@@ -375,11 +377,13 @@ export function ChatWorkspace({
   const [storyMediaUrls, setStoryMediaUrls] = useState<Record<string, string>>({});
   const [botThinkingGroupId, setBotThinkingGroupId] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [recordingVoice, setRecordingVoice] = useState(false);
   const [callSignalQueue, setCallSignalQueue] = useState<
     Array<{ fromId: string; signal: CallSignalData }>
   >([]);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   const endedCallIdsRef = useRef<Set<string>>(new Set());
+  const seenCallMsgIdsRef = useRef<Set<string>>(new Set());
   const syncNudgeRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     activeCallRef.current = activeCall;
@@ -565,12 +569,20 @@ export function ChatWorkspace({
       for (const ev of events) {
         if (ev.p2pType === 'call_signal' && ev.callSignal) {
           const sig = ev.callSignal;
+          if (ev.msgId) {
+            if (seenCallMsgIdsRef.current.has(ev.msgId)) continue;
+            seenCallMsgIdsRef.current.add(ev.msgId);
+            if (seenCallMsgIdsRef.current.size > 300) {
+              const first = seenCallMsgIdsRef.current.values().next().value;
+              if (first) seenCallMsgIdsRef.current.delete(first);
+            }
+          }
           if (endedCallIdsRef.current.has(sig.callId)) {
             continue;
           }
           if (sig.signalType === 'offer' && sig.sdp) {
             const incomingGroupId = sig.groupId || (ev.isGroup ? ev.groupId : undefined);
-            const sendRingingAck = () => {
+            const sendRingingAck = (attempt = 0) => {
               void apiFetch('/api/calls/signal', {
                 method: 'POST',
                 body: JSON.stringify({
@@ -580,9 +592,14 @@ export function ChatWorkspace({
                   kind: sig.kind,
                   signalType: 'ringing',
                 }),
-              }).catch(() => {});
+              }).catch(() => {
+                if (attempt < 1) {
+                  window.setTimeout(() => sendRingingAck(attempt + 1), 400);
+                }
+              });
             };
             const currCall = activeCallRef.current;
+            if (syncNudgeRef.current) syncNudgeRef.current();
             if (incomingGroupId) {
               if (currCall && currCall.callId === sig.callId && currCall.isGroup) {
                 setCallSignalQueue((q) => [...q, { fromId: ev.fromId, signal: sig }]);
@@ -842,7 +859,8 @@ export function ChatWorkspace({
     const scheduleNext = () => {
       if (!active) return;
       if (pollTimer !== null) window.clearTimeout(pollTimer);
-      const delay = activeCallRef.current ? 900 : 1500;
+      // Keep polling even in background tabs so incoming calls arrive immediately without delay!
+      const delay = activeCallRef.current ? 500 : document.hidden ? 2000 : 1100;
       pollTimer = window.setTimeout(() => {
         void syncNow();
       }, delay);
@@ -850,10 +868,6 @@ export function ChatWorkspace({
 
     const syncNow = async () => {
       if (!active || inFlight) return;
-      if (document.hidden && !activeCallRef.current) {
-        scheduleNext();
-        return;
-      }
       inFlight = true;
       try {
         const peerParam = encodeURIComponent(currentPeerRef.current || '');
@@ -1764,6 +1778,33 @@ export function ChatWorkspace({
       mediaKey,
       mediaId,
     });
+  };
+
+  const handleSendVoiceNote = async (blob: Blob, ext: string, mime: string, durationSec: number) => {
+    if (!currentPeerId) {
+      setRecordingVoice(false);
+      return;
+    }
+    try {
+      const msgId = generateUid('m');
+      const mediaKey = `msg:${currentPeerId}:${msgId}`;
+      const fileName = `pesan-suara-${durationSec}s.${ext}`;
+      await saveMediaBlob(user.id, mediaKey, blob);
+      const mediaId = await uploadRelayMediaIfNeeded(currentPeerId, blob, fileName, mime);
+      await sendMessage({
+        id: msgId,
+        kind: 'audio',
+        name: fileName,
+        size: blob.size,
+        mime,
+        mediaKey,
+        mediaId,
+      });
+    } catch {
+      showToast(lang === 'en' ? 'Failed to send voice message.' : 'Gagal mengirim pesan suara.');
+    } finally {
+      setRecordingVoice(false);
+    }
   };
 
   const handleSendLocation = () => {
@@ -3360,6 +3401,13 @@ export function ChatWorkspace({
                       : t.groupChatOnlyAdminBanner}
                 </span>
               </div>
+            ) : recordingVoice ? (
+              <VoiceRecorderBar
+                lang={lang}
+                onSend={handleSendVoiceNote}
+                onCancel={() => setRecordingVoice(false)}
+                onError={(msg) => showToast(msg)}
+              />
             ) : (
             <form
               onSubmit={handleSendText}
@@ -3486,14 +3534,26 @@ export function ChatWorkspace({
                 className="flex-1 min-w-0 bg-transparent border-0 outline-none resize-none py-2.5 px-2 text-[15px] font-medium text-[var(--ink)] placeholder:text-[var(--mute)] max-h-[110px]"
               />
 
-              <button
-                type="submit"
-                disabled={!composerText.trim()}
-                aria-label="Kirim pesan"
-                className="xz-btn-primary w-10 h-10 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
-              >
-                <Send className="w-4 h-4" />
-              </button>
+              {composerText.trim() || currentPeerId === BOT_ID ? (
+                <button
+                  type="submit"
+                  disabled={!composerText.trim()}
+                  aria-label="Kirim pesan"
+                  className="xz-btn-primary w-10 h-10 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setRecordingVoice(true)}
+                  aria-label={lang === 'en' ? 'Record voice message' : 'Rekam pesan suara'}
+                  title={lang === 'en' ? 'Voice message' : 'Pesan suara'}
+                  className="xz-btn-primary w-10 h-10 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Mic className="w-4 h-4" />
+                </button>
+              )}
             </form>
             )}
           </div>

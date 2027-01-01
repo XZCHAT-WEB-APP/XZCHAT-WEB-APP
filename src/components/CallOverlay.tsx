@@ -62,10 +62,33 @@ function buildRtcConfig(extra?: RTCIceServer[]): RTCConfiguration {
     ? extra.filter((s) => s && (typeof s.urls === 'string' || Array.isArray(s.urls)))
     : [];
   return {
-    iceCandidatePoolSize: 6,
+    iceCandidatePoolSize: 8,
     iceTransportPolicy: 'all',
     iceServers: [...validExtra, ...DEFAULT_ICE_SERVERS],
   };
+}
+
+/**
+ * Waits briefly for ICE gathering to finish so host/srflx/relay candidates
+ * are bundled directly inside the SDP offer/answer (single round-trip over HTTP polling!).
+ */
+function waitForIceGatheringComplete(pc: RTCPeerConnection, timeoutMs = 1500): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      pc.removeEventListener('icegatheringstatechange', onState);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') finish();
+    };
+    pc.addEventListener('icegatheringstatechange', onState);
+    const timer = window.setTimeout(finish, timeoutMs);
+  });
 }
 
 function formatDuration(sec: number): string {
@@ -218,6 +241,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const localStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const pendingIceMapRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const localDescriptionSentRef = useRef<Set<string>>(new Set());
+  const queuedOutgoingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const latestOfferSdpRef = useRef<string | undefined>(undefined);
+  const offerRetryTimerRef = useRef<number | null>(null);
   const iceRestartAttemptedRef = useRef<Set<string>>(new Set());
   const disconnectTimersRef = useRef<Map<string, number>>(new Map());
   const sessionTokenRef = useRef(0);
@@ -232,6 +259,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   useEffect(() => {
     activeCallRef.current = call;
+    if (call?.remoteOfferSdp) latestOfferSdpRef.current = call.remoteOfferSdp;
   }, [call]);
   useEffect(() => {
     onSendSignalRef.current = onSendSignal;
@@ -281,6 +309,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const cleanupAll = () => {
     sessionTokenRef.current += 1;
     stopRingtone();
+    if (offerRetryTimerRef.current !== null) {
+      window.clearTimeout(offerRetryTimerRef.current);
+      offerRetryTimerRef.current = null;
+    }
     disconnectTimersRef.current.forEach((t) => window.clearTimeout(t));
     disconnectTimersRef.current.clear();
     pcsRef.current.forEach((pc) => {
@@ -307,6 +339,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       localStreamRef.current = null;
     }
     pendingIceMapRef.current.clear();
+    localDescriptionSentRef.current.clear();
+    queuedOutgoingIceRef.current.clear();
+    latestOfferSdpRef.current = undefined;
     iceRestartAttemptedRef.current.clear();
     setRemoteStreams({});
     setLocalReady(false);
@@ -485,8 +520,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     attachLocalTracksOrRecvOnly(pc, activeCall.kind, stream);
 
-    pc.onicecandidate = (evt) => {
-      if (sessionTokenRef.current !== myToken || !evt.candidate) return;
+    const sendIcePayload = (cand: RTCIceCandidateInit) => {
+      if (!cand.candidate) return;
       void onSendSignalRef.current({
         targetId: remotePeerId,
         ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
@@ -494,11 +529,30 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         kind: activeCall.kind,
         signalType: 'ice',
         candidate: {
-          candidate: evt.candidate.candidate,
-          sdpMid: evt.candidate.sdpMid,
-          sdpMLineIndex: evt.candidate.sdpMLineIndex,
+          candidate: cand.candidate,
+          sdpMid: cand.sdpMid ?? null,
+          sdpMLineIndex: cand.sdpMLineIndex ?? null,
         },
       }).catch(() => {});
+    };
+
+    pc.onicecandidate = (evt) => {
+      if (sessionTokenRef.current !== myToken || !evt.candidate) return;
+      const candInit: RTCIceCandidateInit = {
+        candidate: evt.candidate.candidate,
+        sdpMid: evt.candidate.sdpMid,
+        sdpMLineIndex: evt.candidate.sdpMLineIndex,
+      };
+      // Hold trickle ICE until our SDP offer/answer POST has finished so candidates never race ahead!
+      if (!localDescriptionSentRef.current.has(remotePeerId)) {
+        const list = queuedOutgoingIceRef.current.get(remotePeerId) || [];
+        if (list.length < 24) {
+          list.push(candInit);
+          queuedOutgoingIceRef.current.set(remotePeerId, list);
+        }
+        return;
+      }
+      sendIcePayload(candInit);
     };
 
     pc.ontrack = (evt) => {
@@ -645,6 +699,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
       let sentCount = 0;
       let lastSendErr = '';
+      const sentOffers: Array<{ tid: string; sdp: string }> = [];
       for (const tid of targets) {
         if (cancelled || sessionTokenRef.current !== myToken) return;
         try {
@@ -655,18 +710,61 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             return;
           }
           await pc.setLocalDescription(offer);
+          // Bundle ICE candidates directly into the SDP for instant single-round-trip connect!
+          await waitForIceGatheringComplete(pc, 1500);
+          if (cancelled || sessionTokenRef.current !== myToken) {
+            pc.close();
+            return;
+          }
+          const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
           await onSendSignalRef.current({
             targetId: tid,
             ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
             callId: call.callId,
             kind: call.kind,
             signalType: 'offer',
-            sdp: offer.sdp,
+            sdp: finalSdp,
           });
+          localDescriptionSentRef.current.add(tid);
+          sentOffers.push({ tid, sdp: finalSdp });
+          // Flush any late candidates generated right after SDP POST
+          const queued = queuedOutgoingIceRef.current.get(tid) || [];
+          queuedOutgoingIceRef.current.delete(tid);
+          for (const cand of queued.slice(-8)) {
+            if (!cand.candidate || finalSdp.includes(cand.candidate)) continue;
+            void onSendSignalRef.current({
+              targetId: tid,
+              ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+              callId: call.callId,
+              kind: call.kind,
+              signalType: 'ice',
+              candidate: {
+                candidate: cand.candidate,
+                sdpMid: cand.sdpMid ?? null,
+                sdpMLineIndex: cand.sdpMLineIndex ?? null,
+              },
+            }).catch(() => {});
+          }
           sentCount++;
         } catch (err) {
           lastSendErr = err instanceof Error ? err.message : '';
         }
+      }
+      // Retry offer once after 3.2s if receiver hasn't acknowledged ringing yet (self-heals dropped poll)
+      if (sentOffers.length > 0 && !cancelled && sessionTokenRef.current === myToken) {
+        offerRetryTimerRef.current = window.setTimeout(() => {
+          if (sessionTokenRef.current !== myToken || statusRef.current !== 'calling') return;
+          for (const item of sentOffers) {
+            void onSendSignalRef.current({
+              targetId: item.tid,
+              ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+              callId: call.callId,
+              kind: call.kind,
+              signalType: 'offer',
+              sdp: item.sdp,
+            }).catch(() => {});
+          }
+        }, 3200);
       }
       if (sentCount === 0 && !cancelled && sessionTokenRef.current === myToken) {
         cleanupAll();
@@ -784,6 +882,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           }
 
           if (signal.signalType === 'ringing') {
+            if (offerRetryTimerRef.current !== null) {
+              window.clearTimeout(offerRetryTimerRef.current);
+              offerRetryTimerRef.current = null;
+            }
             if (statusRef.current === 'calling') {
               setStatus('ringing_remote');
             }
@@ -824,7 +926,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           }
 
           if (signal.signalType === 'offer' && signal.sdp) {
-            if (statusRef.current === 'ringing') return;
+            if (statusRef.current === 'ringing') {
+              // Update latest offer SDP from caller retry without disturbing the ringing UI
+              latestOfferSdpRef.current = signal.sdp;
+              return;
+            }
             // Handle mid-call renegotiation / ICE restart or group mesh join
             let pc = pcsRef.current.get(fromId);
             if (!pc || pc.signalingState === 'closed') {
@@ -889,7 +995,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   if (!call) return null;
 
   const acceptIncoming = async () => {
-    if (!call.remoteOfferSdp) return;
+    const offerSdp = latestOfferSdpRef.current || call.remoteOfferSdp;
+    if (!offerSdp) return;
     const myToken = sessionTokenRef.current;
     stopRingtone();
     setStatus('connecting');
@@ -901,18 +1008,43 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const remoteTarget = call.isGroup ? call.fromId || call.peerId : call.peerId;
     const pc = createPeerConnection(call, remoteTarget, stream, myToken);
     try {
-      await pc.setRemoteDescription({ type: 'offer', sdp: call.remoteOfferSdp });
+      await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
       await flushBufferedIce(remoteTarget, pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+      // Embed gathered ICE candidates directly into the answer SDP for instant P2P connect!
+      await waitForIceGatheringComplete(pc, 1500);
+      if (sessionTokenRef.current !== myToken) {
+        pc.close();
+        return;
+      }
+      const finalAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
       await onSendSignalRef.current({
         targetId: remoteTarget,
         ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
         callId: call.callId,
         kind: call.kind,
         signalType: 'answer',
-        sdp: answer.sdp,
+        sdp: finalAnswerSdp,
       });
+      localDescriptionSentRef.current.add(remoteTarget);
+      const queued = queuedOutgoingIceRef.current.get(remoteTarget) || [];
+      queuedOutgoingIceRef.current.delete(remoteTarget);
+      for (const cand of queued.slice(-8)) {
+        if (!cand.candidate || finalAnswerSdp.includes(cand.candidate)) continue;
+        void onSendSignalRef.current({
+          targetId: remoteTarget,
+          ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+          callId: call.callId,
+          kind: call.kind,
+          signalType: 'ice',
+          candidate: {
+            candidate: cand.candidate,
+            sdpMid: cand.sdpMid ?? null,
+            sdpMLineIndex: cand.sdpMLineIndex ?? null,
+          },
+        }).catch(() => {});
+      }
       unlockRemoteAudio();
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : '';

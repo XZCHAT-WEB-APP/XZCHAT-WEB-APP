@@ -775,8 +775,8 @@ export function getAvatarHue(id: string): number {
 
 export function getAvatarInitial(displayName: string, id: string): string {
   if (id === BOT_ID) return '✦';
-  const cleaned = displayName.replace(/^\[/, '').trim();
-  return (cleaned[0] || id[0] || '?').toUpperCase();
+  const cleaned = String(displayName || '').replace(/^\[/, '').trim();
+  return (cleaned[0] || String(id || '')[0] || '?').toUpperCase();
 }
 
 export function formatTimeShort(ts: number): string {

@@ -947,37 +947,84 @@ function buildIceServersFromEnv(env) {
   ];
 }
 
+const CALL_SIG_ORDER = { offer: 0, ringing: 1, answer: 2, ice: 3, reject: 4, hangup: 5 };
+
 async function writeCallSignalKv(kv, recipientId, event) {
   const ts = String(event.at || Date.now()).padStart(14, '0');
   const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
-  const key = `callsig_${recipientId}_${ts}_${rand}`;
-  await kv.put(key, JSON.stringify(event), { expirationTtl: 120 });
+  const sigType = event?.callSignal?.signalType;
+  const writes = [kv.put(`callsig_${recipientId}_${ts}_${rand}`, JSON.stringify(event), { expirationTtl: 120 })];
+  // Direct single-key mailbox avoids Cloudflare KV list() eventual-consistency missed incoming calls!
+  if (sigType === 'offer') {
+    writes.push(kv.put(`calloffer_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 65 }));
+  } else if (sigType === 'hangup' || sigType === 'reject') {
+    writes.push(kv.delete(`calloffer_box_${recipientId}`).catch(() => {}));
+  }
+  // When receiver answers or rings, clear the caller's stale offer box on receiver's side
+  if (sigType === 'ringing' || sigType === 'answer') {
+    writes.push(kv.delete(`calloffer_box_${event.fromId}`).catch(() => {}));
+  }
+  await Promise.all(writes);
 }
 
 async function drainCallSignalsKv(kv, userId) {
   const prefix = `callsig_${userId}_`;
-  const listed = await kv.list({ prefix, limit: 100 });
+  const [offerBoxRaw, listed] = await Promise.all([
+    kv.get(`calloffer_box_${userId}`).catch(() => null),
+    kv.list({ prefix, limit: 100 }),
+  ]);
   const keys = (listed.keys || []).map((k) => k.name).sort();
-  if (keys.length === 0) return [];
-  const entries = await Promise.all(
-    keys.map(async (k) => {
-      try {
-        const raw = await kv.get(k);
-        return raw ? JSON.parse(raw) : null;
-      } catch {
-        return null;
-      }
-    })
-  );
-  await Promise.all(keys.map((k) => kv.delete(k).catch(() => {})));
-  return entries.filter(Boolean);
+  const entries = [];
+  if (offerBoxRaw) {
+    try {
+      const parsedOffer = JSON.parse(offerBoxRaw);
+      if (parsedOffer && parsedOffer.callSignal) entries.push(parsedOffer);
+    } catch {
+      // ignore corrupted entry
+    }
+  }
+  if (keys.length > 0) {
+    const listedEntries = await Promise.all(
+      keys.map(async (k) => {
+        try {
+          const raw = await kv.get(k);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of listedEntries) {
+      if (item) entries.push(item);
+    }
+    await Promise.all(keys.map((k) => kv.delete(k).catch(() => {})));
+  }
+  if (offerBoxRaw && entries.length > 0) {
+    await kv.delete(`calloffer_box_${userId}`).catch(() => {});
+  }
+  // Deduplicate by msgId and deliver offer -> ringing -> answer -> ice in order
+  const seen = new Set();
+  const deduped = [];
+  for (const e of entries) {
+    const key = e.msgId || `${e.fromId}_${e.callSignal?.callId}_${e.callSignal?.signalType}_${e.at}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(e);
+  }
+  deduped.sort((a, b) => {
+    const oa = CALL_SIG_ORDER[a.callSignal?.signalType] ?? 9;
+    const ob = CALL_SIG_ORDER[b.callSignal?.signalType] ?? 9;
+    if (oa !== ob) return oa - ob;
+    return (a.at || 0) - (b.at || 0);
+  });
+  return deduped;
 }
 
 async function allowCallOfferKv(kv, senderId, targetId) {
   const minuteBucket = Math.floor(Date.now() / 60_000);
   const k = `calloffer_${senderId}_${targetId}_${minuteBucket}`;
   const count = parseInt((await kv.get(k)) || '0', 10);
-  if (count >= 8) return false;
+  if (count >= 12) return false;
   await kv.put(k, String(count + 1), { expirationTtl: 120 });
   return true;
 }

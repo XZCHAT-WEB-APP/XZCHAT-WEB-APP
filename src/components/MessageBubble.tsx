@@ -13,6 +13,7 @@ import { fetchMediaBlob } from '../utils/api';
 import { loadMediaBlob, saveMediaBlob } from '../utils/vault';
 import { RoleInlineLabel } from './BrandMark';
 import { StickerPlayer } from './StickerPlayer';
+import { VoiceNotePlayer } from './VoiceNotePlayer';
 
 interface MessageBubbleProps {
   message: ChatMessage;
@@ -147,7 +148,7 @@ function MediaAttachment({
 
   if (message.kind === 'audio') {
     return url ? (
-      <audio controls preload="metadata" loop={false} src={url} className="max-w-full min-w-[220px] h-10" />
+      <VoiceNotePlayer src={url} name={message.name} mine={message.mine} />
     ) : (
       <div className="text-[12px] opacity-80 py-1">Memuat audio…</div>
     );

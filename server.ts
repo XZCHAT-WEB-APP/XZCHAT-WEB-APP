@@ -1035,6 +1035,8 @@ const CALL_SIGNAL_TTL_MS = 90_000;
 const callQueues = new Map<string, StoredRelayMessage[]>();
 const callOfferRateMap = new Map<string, number[]>();
 
+const CALL_SIG_ORDER: Record<string, number> = { offer: 0, ringing: 1, answer: 2, ice: 3, reject: 4, hangup: 5 };
+
 function pushCallSignal(recipientId: string, msg: StoredRelayMessage) {
   const cutoff = Date.now() - CALL_SIGNAL_TTL_MS;
   const existing = (callQueues.get(recipientId) || []).filter((e) => e.at >= cutoff);
@@ -1047,7 +1049,14 @@ function drainCallSignals(recipientId: string): StoredRelayMessage[] {
   if (!list || list.length === 0) return [];
   callQueues.delete(recipientId);
   const cutoff = Date.now() - CALL_SIGNAL_TTL_MS;
-  return list.filter((e) => e.at >= cutoff);
+  return list
+    .filter((e) => e.at >= cutoff)
+    .sort((a, b) => {
+      const oa = CALL_SIG_ORDER[a.callSignal?.signalType || ''] ?? 9;
+      const ob = CALL_SIG_ORDER[b.callSignal?.signalType || ''] ?? 9;
+      if (oa !== ob) return oa - ob;
+      return (a.at || 0) - (b.at || 0);
+    });
 }
 
 function allowCallOffer(senderId: string, targetId: string): boolean {
@@ -1055,7 +1064,7 @@ function allowCallOffer(senderId: string, targetId: string): boolean {
   const now = Date.now();
   const cutoff = now - 60_000;
   const recent = (callOfferRateMap.get(key) || []).filter((t) => t > cutoff);
-  if (recent.length >= 8) return false;
+  if (recent.length >= 12) return false;
   recent.push(now);
   callOfferRateMap.set(key, recent);
   if (callOfferRateMap.size > 2000) {
