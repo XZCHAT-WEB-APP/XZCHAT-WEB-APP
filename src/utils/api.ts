@@ -1,9 +1,10 @@
-import type { BanInfo } from '../types/xzchat';
+import type { BanInfo, MaintenanceInfo } from '../types/xzchat';
 
 // In-memory Bearer token store (avoids localStorage token storage).
 let memoryToken = '';
 let onUnauthorizedCb: (() => void) | null = null;
 let onBannedCb: ((ban: BanInfo) => void) | null = null;
+let onMaintenanceCb: ((info: MaintenanceInfo) => void) | null = null;
 let unauthorizedFired = false;
 
 export function setAuthToken(token: string): void {
@@ -25,6 +26,33 @@ export function setUnauthorizedHandler(cb: (() => void) | null): void {
 
 export function setBannedHandler(cb: ((ban: BanInfo) => void) | null): void {
   onBannedCb = cb;
+}
+
+export function setMaintenanceHandler(cb: ((info: MaintenanceInfo) => void) | null): void {
+  onMaintenanceCb = cb;
+}
+
+function maybeTriggerMaintenance(status: number, data: Record<string, unknown>): boolean {
+  if (status === 503 && data && data.maintenance === true) {
+    const raw = (data.maintenanceInfo || {}) as Record<string, unknown>;
+    const info: MaintenanceInfo = {
+      enabled: true,
+      message:
+        typeof raw.message === 'string' && raw.message.trim()
+          ? raw.message.trim()
+          : typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'System sedang maintenance. Tunggu info di saluran WhatsApp resmi.',
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : null,
+      whatsappChannelUrl:
+        typeof raw.whatsappChannelUrl === 'string' && raw.whatsappChannelUrl.startsWith('https://')
+          ? raw.whatsappChannelUrl
+          : 'https://whatsapp.com/channel/0029Vb9G6D71yT2AUCr8ey2c',
+    };
+    onMaintenanceCb?.(info);
+    return true;
+  }
+  return false;
 }
 
 function maybeTriggerBanned(status: number, data: Record<string, unknown>): boolean {
@@ -98,6 +126,7 @@ export async function apiFetch<T = unknown>(
   const data = (isJson ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
   if (!res.ok) {
     maybeTriggerBanned(res.status, data);
+    maybeTriggerMaintenance(res.status, data);
     if (res.status === 401 && !url.startsWith('/api/auth/') && onUnauthorizedCb && !unauthorizedFired) {
       unauthorizedFired = true;
       clearAuthToken();
@@ -198,6 +227,7 @@ export async function uploadMediaBlob(params: {
         const json = (ct.includes('application/json') ? await res.json().catch(() => ({})) : {}) as Record<string, unknown>;
         if (!res.ok) {
           maybeTriggerBanned(res.status, json);
+          maybeTriggerMaintenance(res.status, json);
           if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
             unauthorizedFired = true;
             clearAuthToken();
@@ -250,9 +280,10 @@ export async function fetchMediaBlob(mediaId: string): Promise<Blob | null> {
     credentials: 'include',
   });
   if (!res.ok) {
-    if (res.status === 403) {
+    if (res.status === 403 || res.status === 503) {
       const errJson = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       maybeTriggerBanned(res.status, errJson);
+      maybeTriggerMaintenance(res.status, errJson);
     }
     if (res.status === 401 && onUnauthorizedCb && !unauthorizedFired) {
       unauthorizedFired = true;

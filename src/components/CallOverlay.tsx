@@ -9,6 +9,7 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
 } from 'lucide-react';
 import { AvatarFrame } from './AvatarFrame';
 import type { AvatarFrameId, CallSignalData } from '../types/xzchat';
@@ -33,6 +34,7 @@ interface CallOverlayProps {
   currentUserId: string;
   currentUserName: string;
   currentUserFrame?: AvatarFrameId;
+  iceServers?: RTCIceServer[];
   incomingSignal: { fromId: string; signal: CallSignalData } | null;
   onSignalConsumed: () => void;
   onSendSignal: (payload: {
@@ -48,20 +50,42 @@ interface CallOverlayProps {
   lang: 'id' | 'en';
 }
 
-const ICE_SERVERS: RTCConfiguration = {
-  iceCandidatePoolSize: 4,
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-};
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+function buildRtcConfig(extra?: RTCIceServer[]): RTCConfiguration {
+  const validExtra = Array.isArray(extra)
+    ? extra.filter((s) => s && (typeof s.urls === 'string' || Array.isArray(s.urls)))
+    : [];
+  return {
+    iceCandidatePoolSize: 6,
+    iceTransportPolicy: 'all',
+    iceServers: [...validExtra, ...DEFAULT_ICE_SERVERS],
+  };
+}
 
 function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function playMediaSafe(el: HTMLMediaElement | null) {
+  if (!el) return;
+  try {
+    const p = el.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        // Autoplay restriction handled by user gesture / next click
+      });
+    }
+  } catch {
+    // ignore
+  }
 }
 
 interface RemoteVideoTileProps {
@@ -84,14 +108,55 @@ const RemoteVideoTile: React.FC<RemoteVideoTileProps> = ({
   const [hasLiveVideo, setHasLiveVideo] = useState(false);
 
   useEffect(() => {
+    const updateTrackState = () => {
+      const vidTracks = stream
+        ? stream.getVideoTracks().filter((t) => t.readyState === 'live' && !t.muted)
+        : [];
+      const fallbackVidTracks = stream
+        ? stream.getVideoTracks().filter((t) => t.readyState === 'live')
+        : [];
+      setHasLiveVideo(showVideo && (vidTracks.length > 0 || fallbackVidTracks.length > 0));
+    };
+
     if (audioRef.current) {
-      audioRef.current.srcObject = stream || null;
+      if (audioRef.current.srcObject !== (stream || null)) {
+        audioRef.current.srcObject = stream || null;
+      }
+      if (stream) playMediaSafe(audioRef.current);
     }
     if (videoRef.current) {
-      videoRef.current.srcObject = stream || null;
+      if (videoRef.current.srcObject !== (stream || null)) {
+        videoRef.current.srcObject = stream || null;
+      }
+      if (stream) playMediaSafe(videoRef.current);
     }
-    const vidTracks = stream ? stream.getVideoTracks().filter((t) => t.readyState === 'live') : [];
-    setHasLiveVideo(showVideo && vidTracks.length > 0);
+
+    updateTrackState();
+    if (!stream) return;
+
+    const handleTrackChange = () => {
+      updateTrackState();
+      if (audioRef.current) playMediaSafe(audioRef.current);
+      if (videoRef.current) playMediaSafe(videoRef.current);
+    };
+
+    stream.addEventListener('addtrack', handleTrackChange);
+    stream.addEventListener('removetrack', handleTrackChange);
+    stream.getTracks().forEach((t) => {
+      t.addEventListener('unmute', handleTrackChange);
+      t.addEventListener('mute', handleTrackChange);
+      t.addEventListener('ended', handleTrackChange);
+    });
+
+    return () => {
+      stream.removeEventListener('addtrack', handleTrackChange);
+      stream.removeEventListener('removetrack', handleTrackChange);
+      stream.getTracks().forEach((t) => {
+        t.removeEventListener('unmute', handleTrackChange);
+        t.removeEventListener('mute', handleTrackChange);
+        t.removeEventListener('ended', handleTrackChange);
+      });
+    };
   }, [stream, showVideo]);
 
   return (
@@ -102,6 +167,7 @@ const RemoteVideoTile: React.FC<RemoteVideoTileProps> = ({
           ref={videoRef}
           autoPlay
           playsInline
+          muted
           className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
             hasLiveVideo ? 'opacity-100' : 'opacity-0'
           }`}
@@ -140,6 +206,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   currentUserId,
   currentUserName,
   currentUserFrame,
+  iceServers,
   incomingSignal,
   onSignalConsumed,
   onSendSignal,
@@ -147,14 +214,34 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   lang,
 }) => {
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const remoteStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const pendingIceMapRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
-  const mountedCallIdRef = useRef<string | null>(null);
+  const iceRestartAttemptedRef = useRef<Set<string>>(new Set());
+  const disconnectTimersRef = useRef<Map<string, number>>(new Map());
+  const sessionTokenRef = useRef(0);
+  const signalChainRef = useRef<Promise<void>>(Promise.resolve());
+  const activeCallRef = useRef<ActiveCallSession | null>(null);
   const statusRef = useRef<'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected'>('calling');
   const ringTimerRef = useRef<number | null>(null);
   const ringCtxRef = useRef<AudioContext | null>(null);
-  const audioOnlyFallbackRef = useRef(false);
+  const onSendSignalRef = useRef(onSendSignal);
+  const onEndRef = useRef(onEnd);
+  const iceServersRef = useRef(iceServers);
+
+  useEffect(() => {
+    activeCallRef.current = call;
+  }, [call]);
+  useEffect(() => {
+    onSendSignalRef.current = onSendSignal;
+  }, [onSendSignal]);
+  useEffect(() => {
+    onEndRef.current = onEnd;
+  }, [onEnd]);
+  useEffect(() => {
+    iceServersRef.current = iceServers;
+  }, [iceServers]);
 
   const [status, setStatusState] = useState<'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected'>('calling');
   const setStatus = (s: 'ringing' | 'calling' | 'ringing_remote' | 'connecting' | 'connected') => {
@@ -166,6 +253,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [camOff, setCamOff] = useState(false);
   const [facing, setFacing] = useState<'user' | 'environment'>('user');
   const [mediaError, setMediaError] = useState('');
+  const [listenOnly, setListenOnly] = useState(false);
+  const [slowNotice, setSlowNotice] = useState('');
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [localReady, setLocalReady] = useState(false);
 
@@ -180,16 +270,32 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
   };
 
+  const clearDisconnectTimer = (peerId: string) => {
+    const t = disconnectTimersRef.current.get(peerId);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      disconnectTimersRef.current.delete(peerId);
+    }
+  };
+
   const cleanupAll = () => {
+    sessionTokenRef.current += 1;
     stopRingtone();
+    disconnectTimersRef.current.forEach((t) => window.clearTimeout(t));
+    disconnectTimersRef.current.clear();
     pcsRef.current.forEach((pc) => {
       try {
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
         pc.close();
       } catch {
         // ignore
       }
     });
     pcsRef.current.clear();
+    remoteStreamsRef.current.clear();
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => {
         try {
@@ -201,42 +307,60 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       localStreamRef.current = null;
     }
     pendingIceMapRef.current.clear();
-    audioOnlyFallbackRef.current = false;
+    iceRestartAttemptedRef.current.clear();
     setRemoteStreams({});
     setLocalReady(false);
+    setListenOnly(false);
+    setSlowNotice('');
+    setAudioBlocked(false);
   };
 
-  const ensureLocalMedia = async (kind: 'voice' | 'video', facingMode: 'user' | 'environment') => {
+  const unlockRemoteAudio = () => {
+    setAudioBlocked(false);
+    document.querySelectorAll('[data-xz-call-media="true"] audio, [data-xz-call-media="true"] video').forEach((el) => {
+      playMediaSafe(el as HTMLMediaElement);
+    });
+  };
+
+  const ensureLocalMedia = async (
+    kind: 'voice' | 'video',
+    facingMode: 'user' | 'environment'
+  ): Promise<MediaStream | null> => {
     if (localStreamRef.current) return localStreamRef.current;
     if (!navigator.mediaDevices?.getUserMedia) {
+      setListenOnly(true);
       setMediaError(
         lang === 'en'
-          ? 'Browser does not support microphone/camera calls on this page (use HTTPS).'
-          : 'Browser tidak mendukung panggilan suara/video di halaman ini (pastikan menggunakan HTTPS).'
+          ? 'Browser microphone/camera unavailable (use HTTPS). Switched to listen-only mode.'
+          : 'Mikrofon/kamera tidak tersedia di halaman ini (gunakan HTTPS). Mode dengar saja aktif.'
       );
       return null;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: kind === 'video' ? { facingMode } : false,
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: kind === 'video' ? { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } } : false,
       });
       localStreamRef.current = stream;
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
+        playMediaSafe(localVideoRef.current);
       }
       setLocalReady(true);
+      setListenOnly(false);
       setMediaError('');
       return stream;
     } catch {
-      // Fallback: if video camera is busy/missing (common when testing 2 tabs), connect audio-only
       if (kind === 'video') {
         try {
-          const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          const audioStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
           localStreamRef.current = audioStream;
-          audioOnlyFallbackRef.current = true;
           setCamOff(true);
           setLocalReady(true);
+          setListenOnly(false);
           setMediaError(
             lang === 'en'
               ? 'Camera unavailable — connected with audio only.'
@@ -244,13 +368,15 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           );
           return audioStream;
         } catch {
-          // fall through to full error
+          // fall through to listen-only mode
         }
       }
+      setListenOnly(true);
+      setCamOff(kind === 'video');
       setMediaError(
         lang === 'en'
-          ? 'Could not access microphone/camera. Please allow device permissions.'
-          : 'Tidak dapat mengakses mikrofon/kamera. Izinkan akses perangkat di browser Anda.'
+          ? 'Microphone/camera blocked — connected in listen-only mode. Allow permission in browser settings.'
+          : 'Mikrofon/kamera diblokir — tersambung mode dengar saja. Izinkan akses di pengaturan browser.'
       );
       return null;
     }
@@ -258,14 +384,92 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+      playMediaSafe(localVideoRef.current);
     }
-  }, [localReady, call?.kind, status]);
+  }, [localReady, call?.kind, status, camOff]);
+
+  const flushBufferedIce = async (peerId: string, pc: RTCPeerConnection) => {
+    const buffered = pendingIceMapRef.current.get(peerId) || [];
+    pendingIceMapRef.current.delete(peerId);
+    for (const ice of buffered) {
+      try {
+        await pc.addIceCandidate(ice);
+      } catch {
+        // ignore stale candidate
+      }
+    }
+  };
+
+  const attachLocalTracksOrRecvOnly = (
+    pc: RTCPeerConnection,
+    kind: 'voice' | 'video',
+    stream: MediaStream | null
+  ) => {
+    if (stream && stream.getTracks().length > 0) {
+      const hasAudio = stream.getAudioTracks().length > 0;
+      const hasVideo = stream.getVideoTracks().length > 0;
+      stream.getTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+      });
+      if (!hasAudio) {
+        try {
+          pc.addTransceiver('audio', { direction: 'recvonly' });
+        } catch {
+          // ignore
+        }
+      }
+      if (kind === 'video' && !hasVideo) {
+        try {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    try {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      if (kind === 'video') {
+        pc.addTransceiver('video', { direction: 'recvonly' });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const attemptIceRestart = async (activeCall: ActiveCallSession, remotePeerId: string, pc: RTCPeerConnection) => {
+    if (iceRestartAttemptedRef.current.has(remotePeerId)) return false;
+    iceRestartAttemptedRef.current.add(remotePeerId);
+    try {
+      setSlowNotice(
+        lang === 'en'
+          ? 'Reconnecting encrypted path…'
+          : 'Mencoba menyambungkan ulang jalur terenkripsi…'
+      );
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      await onSendSignalRef.current({
+        targetId: remotePeerId,
+        ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
+        callId: activeCall.callId,
+        kind: activeCall.kind,
+        signalType: 'offer',
+        sdp: offer.sdp,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const createPeerConnection = (
     activeCall: ActiveCallSession,
     remotePeerId: string,
-    stream: MediaStream
+    stream: MediaStream | null,
+    myToken: number
   ) => {
     const existing = pcsRef.current.get(remotePeerId);
     if (existing) {
@@ -275,42 +479,78 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         // ignore
       }
     }
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+    clearDisconnectTimer(remotePeerId);
+    const pc = new RTCPeerConnection(buildRtcConfig(iceServersRef.current));
     pcsRef.current.set(remotePeerId, pc);
 
-    stream.getTracks().forEach((track) => {
-      pc.addTrack(track, stream);
-    });
+    attachLocalTracksOrRecvOnly(pc, activeCall.kind, stream);
 
     pc.onicecandidate = (evt) => {
-      if (evt.candidate) {
-        void onSendSignal({
-          targetId: remotePeerId,
-          ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
-          callId: activeCall.callId,
-          kind: activeCall.kind,
-          signalType: 'ice',
-          candidate: {
-            candidate: evt.candidate.candidate,
-            sdpMid: evt.candidate.sdpMid,
-            sdpMLineIndex: evt.candidate.sdpMLineIndex,
-          },
-        });
-      }
+      if (sessionTokenRef.current !== myToken || !evt.candidate) return;
+      void onSendSignalRef.current({
+        targetId: remotePeerId,
+        ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
+        callId: activeCall.callId,
+        kind: activeCall.kind,
+        signalType: 'ice',
+        candidate: {
+          candidate: evt.candidate.candidate,
+          sdpMid: evt.candidate.sdpMid,
+          sdpMLineIndex: evt.candidate.sdpMLineIndex,
+        },
+      }).catch(() => {});
     };
 
     pc.ontrack = (evt) => {
-      const [remoteStream] = evt.streams;
-      if (!remoteStream) return;
-      setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: remoteStream }));
+      if (sessionTokenRef.current !== myToken) return;
+      let merged = remoteStreamsRef.current.get(remotePeerId);
+      if (evt.streams && evt.streams[0]) {
+        merged = evt.streams[0];
+        if (!merged.getTracks().some((t) => t.id === evt.track.id)) {
+          merged.addTrack(evt.track);
+        }
+      } else {
+        if (!merged) merged = new MediaStream();
+        if (!merged.getTracks().some((t) => t.id === evt.track.id)) {
+          merged.addTrack(evt.track);
+        }
+      }
+      remoteStreamsRef.current.set(remotePeerId, merged);
+      setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: merged! }));
       setStatus('connected');
+      setSlowNotice('');
     };
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        setStatus('connected');
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+    const handleHealthy = () => {
+      if (sessionTokenRef.current !== myToken) return;
+      clearDisconnectTimer(remotePeerId);
+      setStatus('connected');
+      setSlowNotice('');
+      iceRestartAttemptedRef.current.delete(remotePeerId);
+    };
+
+    const handleDropOrFail = (immediateFail: boolean) => {
+      if (sessionTokenRef.current !== myToken) return;
+      const runFail = () => {
+        if (sessionTokenRef.current !== myToken) return;
+        const curr = pcsRef.current.get(remotePeerId);
+        if (!curr) return;
+        if (curr.iceConnectionState === 'connected' || curr.iceConnectionState === 'completed') return;
+        if (activeCall.direction === 'outgoing' && !iceRestartAttemptedRef.current.has(remotePeerId)) {
+          void attemptIceRestart(activeCall, remotePeerId, curr).then((ok) => {
+            if (!ok && !activeCall.isGroup && sessionTokenRef.current === myToken) {
+              cleanupAll();
+              onEndRef.current(
+                lang === 'en'
+                  ? 'Connection failed. Check network/firewall.'
+                  : 'Koneksi panggilan gagal. Periksa jaringan Anda.'
+              );
+            }
+          });
+          return;
+        }
         pcsRef.current.delete(remotePeerId);
+        remoteStreamsRef.current.delete(remotePeerId);
         setRemoteStreams((prev) => {
           const next = { ...prev };
           delete next[remotePeerId];
@@ -318,17 +558,46 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         });
         if (!activeCall.isGroup) {
           cleanupAll();
-          onEnd(lang === 'en' ? 'Call ended.' : 'Panggilan berakhir.');
+          onEndRef.current(
+            lang === 'en'
+              ? 'Call disconnected due to network limits.'
+              : 'Panggilan terputus karena koneksi jaringan.'
+          );
         }
+      };
+
+      if (immediateFail) {
+        runFail();
+      } else {
+        clearDisconnectTimer(remotePeerId);
+        const timer = window.setTimeout(runFail, 4500);
+        disconnectTimersRef.current.set(remotePeerId, timer);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const s = pc.iceConnectionState;
+      if (s === 'connected' || s === 'completed') handleHealthy();
+      else if (s === 'failed') handleDropOrFail(true);
+      else if (s === 'disconnected') handleDropOrFail(false);
+    };
+
+    pc.onconnectionstatechange = () => {
+      const s = pc.connectionState;
+      if (s === 'connected') handleHealthy();
+      else if (s === 'failed') handleDropOrFail(true);
+      else if (s === 'disconnected') handleDropOrFail(false);
+      else if (s === 'closed' && sessionTokenRef.current === myToken && !activeCall.isGroup) {
+        pcsRef.current.delete(remotePeerId);
       }
     };
 
     return pc;
   };
 
+  // Start outgoing call or display incoming ringing UI (safe under React StrictMode)
   useEffect(() => {
     if (!call) {
-      mountedCallIdRef.current = null;
       cleanupAll();
       setElapsed(0);
       setMuted(false);
@@ -336,19 +605,32 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       setMediaError('');
       return;
     }
-    if (mountedCallIdRef.current === call.callId) return;
-    mountedCallIdRef.current = call.callId;
+
+    const myToken = ++sessionTokenRef.current;
+    let cancelled = false;
     setElapsed(0);
+    setSlowNotice('');
+    setMediaError('');
 
     if (call.direction === 'incoming') {
       setStatus('ringing');
-      return;
+      return () => {
+        cancelled = true;
+        if (sessionTokenRef.current === myToken) {
+          cleanupAll();
+        }
+      };
     }
 
     setStatus('calling');
     void (async () => {
       const stream = await ensureLocalMedia(call.kind, facing);
-      if (!stream) return;
+      if (cancelled || sessionTokenRef.current !== myToken) {
+        if (stream && sessionTokenRef.current !== myToken) {
+          stream.getTracks().forEach((t) => t.stop());
+        }
+        return;
+      }
 
       const targets = call.isGroup
         ? (call.memberIds || []).filter((id) => id !== currentUserId && id !== '0')
@@ -364,11 +646,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       let sentCount = 0;
       let lastSendErr = '';
       for (const tid of targets) {
+        if (cancelled || sessionTokenRef.current !== myToken) return;
         try {
-          const pc = createPeerConnection(call, tid, stream);
+          const pc = createPeerConnection(call, tid, stream, myToken);
           const offer = await pc.createOffer();
+          if (cancelled || sessionTokenRef.current !== myToken) {
+            pc.close();
+            return;
+          }
           await pc.setLocalDescription(offer);
-          await onSendSignal({
+          await onSendSignalRef.current({
             targetId: tid,
             ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
             callId: call.callId,
@@ -381,9 +668,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           lastSendErr = err instanceof Error ? err.message : '';
         }
       }
-      if (sentCount === 0) {
+      if (sentCount === 0 && !cancelled && sessionTokenRef.current === myToken) {
         cleanupAll();
-        onEnd(
+        onEndRef.current(
           lastSendErr ||
             (lang === 'en'
               ? 'Could not reach recipient. Try again.'
@@ -393,8 +680,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     })();
 
     return () => {
-      cleanupAll();
+      cancelled = true;
+      if (sessionTokenRef.current === myToken) {
+        cleanupAll();
+      }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [call?.callId]);
 
   // Subtle Web Audio ringtone (incoming) & ringback tone (outgoing)
@@ -437,7 +728,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     return () => stopRingtone();
   }, [call?.callId, status]);
 
-  // Auto-timeout unanswered outgoing calls after 45s instead of hanging forever
+  // Auto-timeout unanswered outgoing calls after 45s
   useEffect(() => {
     if (!call || (status !== 'calling' && status !== 'ringing_remote')) return;
     const timeoutId = window.setTimeout(() => {
@@ -446,7 +737,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           ? (call.memberIds || []).filter((id) => id !== currentUserId && id !== '0')
           : [call.peerId];
         for (const tid of targets) {
-          void onSendSignal({
+          void onSendSignalRef.current({
             targetId: tid,
             ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
             callId: call.callId,
@@ -455,116 +746,140 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           }).catch(() => {});
         }
         cleanupAll();
-        onEnd(lang === 'en' ? 'No answer.' : 'Tidak ada jawaban.');
+        onEndRef.current(lang === 'en' ? 'No answer.' : 'Tidak ada jawaban.');
       }
     }, 45_000);
     return () => window.clearTimeout(timeoutId);
-  }, [call?.callId, status]);
+  }, [call?.callId, status, currentUserId, lang]);
 
-  // Handle remote WebRTC signaling updates strictly in FIFO order (both 1:1 & group mesh)
+  // Helpful notice when ICE negotiation takes >10s (common on strict Wi-Fi/mobile NAT)
+  useEffect(() => {
+    if (!call || status !== 'connecting') return;
+    const id = window.setTimeout(() => {
+      if (statusRef.current === 'connecting') {
+        setSlowNotice(
+          lang === 'en'
+            ? 'Negotiating across networks… This may take a moment behind strict Wi-Fi/4G firewalls.'
+            : 'Menghubungkan lintas jaringan… Jika memakai Wi-Fi/data berbeda yang ketat, koneksi bisa butuh beberapa detik lebih lama.'
+        );
+      }
+    }, 10_000);
+    return () => window.clearTimeout(id);
+  }, [call?.callId, status, lang]);
+
+  // Serialized FIFO handler for remote WebRTC signaling (prevents race inside setRemoteDescription/ICE)
   useEffect(() => {
     if (!call || !incomingSignal) return;
     const { fromId, signal } = incomingSignal;
-    if (signal.callId !== call.callId || (!call.isGroup && fromId !== call.peerId)) {
-      onSignalConsumed();
-      return;
-    }
+    const myToken = sessionTokenRef.current;
 
-    void (async () => {
-      try {
-        if (signal.signalType === 'ringing') {
-          if (statusRef.current === 'calling') {
-            setStatus('ringing_remote');
+    signalChainRef.current = signalChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const activeCall = activeCallRef.current;
+          if (!activeCall || sessionTokenRef.current !== myToken) return;
+          if (signal.callId !== activeCall.callId || (!activeCall.isGroup && fromId !== activeCall.peerId)) {
+            return;
           }
-          return;
-        }
 
-        if (signal.signalType === 'reject' || signal.signalType === 'hangup') {
-          if (call.isGroup) {
-            const pc = pcsRef.current.get(fromId);
-            if (pc) {
-              try {
-                pc.close();
-              } catch {
-                // ignore
-              }
-              pcsRef.current.delete(fromId);
+          if (signal.signalType === 'ringing') {
+            if (statusRef.current === 'calling') {
+              setStatus('ringing_remote');
             }
-            setRemoteStreams((prev) => {
-              const next = { ...prev };
-              delete next[fromId];
-              return next;
+            return;
+          }
+
+          if (signal.signalType === 'reject' || signal.signalType === 'hangup') {
+            if (activeCall.isGroup) {
+              clearDisconnectTimer(fromId);
+              const pc = pcsRef.current.get(fromId);
+              if (pc) {
+                try {
+                  pc.close();
+                } catch {
+                  // ignore
+                }
+                pcsRef.current.delete(fromId);
+              }
+              remoteStreamsRef.current.delete(fromId);
+              setRemoteStreams((prev) => {
+                const next = { ...prev };
+                delete next[fromId];
+                return next;
+              });
+              return;
+            }
+            cleanupAll();
+            onEndRef.current(
+              signal.signalType === 'reject'
+                ? lang === 'en'
+                  ? 'Call declined.'
+                  : 'Panggilan ditolak.'
+                : lang === 'en'
+                  ? 'Call ended.'
+                  : 'Panggilan selesai.'
+            );
+            return;
+          }
+
+          if (signal.signalType === 'offer' && signal.sdp) {
+            if (statusRef.current === 'ringing') return;
+            // Handle mid-call renegotiation / ICE restart or group mesh join
+            let pc = pcsRef.current.get(fromId);
+            if (!pc || pc.signalingState === 'closed') {
+              const stream = await ensureLocalMedia(activeCall.kind, facing);
+              if (sessionTokenRef.current !== myToken) return;
+              pc = createPeerConnection(activeCall, fromId, stream, myToken);
+            }
+            await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+            await flushBufferedIce(fromId, pc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await onSendSignalRef.current({
+              targetId: fromId,
+              ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
+              callId: activeCall.callId,
+              kind: activeCall.kind,
+              signalType: 'answer',
+              sdp: answer.sdp,
             });
             return;
           }
-          cleanupAll();
-          onEnd(
-            signal.signalType === 'reject'
-              ? lang === 'en'
-                ? 'Call declined.'
-                : 'Panggilan ditolak.'
-              : lang === 'en'
-                ? 'Call ended.'
-                : 'Panggilan selesai.'
-          );
-          return;
-        }
 
-        if (signal.signalType === 'offer' && signal.sdp && statusRef.current !== 'ringing') {
-          const stream = await ensureLocalMedia(call.kind, facing);
-          if (!stream) return;
-          const pc = createPeerConnection(call, fromId, stream);
-          await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
-          const buffered = pendingIceMapRef.current.get(fromId) || [];
-          for (const ice of buffered) {
-            await pc.addIceCandidate(ice).catch(() => {});
+          const pc = pcsRef.current.get(fromId);
+          if (signal.signalType === 'answer' && pc && signal.sdp) {
+            if (pc.signalingState === 'have-local-offer') {
+              await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+              setStatus('connecting');
+              await flushBufferedIce(fromId, pc);
+            }
+          } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
+            const init: RTCIceCandidateInit = {
+              candidate: signal.candidate.candidate,
+              sdpMid: signal.candidate.sdpMid ?? undefined,
+              sdpMLineIndex: signal.candidate.sdpMLineIndex ?? undefined,
+            };
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(init).catch(() => {});
+            } else {
+              const list = pendingIceMapRef.current.get(fromId) || [];
+              if (list.length < 60) {
+                list.push(init);
+                pendingIceMapRef.current.set(fromId, list);
+              }
+            }
           }
-          pendingIceMapRef.current.delete(fromId);
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await onSendSignal({
-            targetId: fromId,
-            ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
-            callId: call.callId,
-            kind: call.kind,
-            signalType: 'answer',
-            sdp: answer.sdp,
-          });
-          return;
+        } catch {
+          // ignore transient malformed signal
+        } finally {
+          onSignalConsumed();
         }
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incomingSignal, call?.callId]);
 
-        const pc = pcsRef.current.get(fromId);
-        if (signal.signalType === 'answer' && pc && signal.sdp) {
-          await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
-          setStatus('connecting');
-          const buffered = pendingIceMapRef.current.get(fromId) || [];
-          for (const ice of buffered) {
-            await pc.addIceCandidate(ice).catch(() => {});
-          }
-          pendingIceMapRef.current.delete(fromId);
-        } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
-          const init: RTCIceCandidateInit = {
-            candidate: signal.candidate.candidate,
-            sdpMid: signal.candidate.sdpMid ?? undefined,
-            sdpMLineIndex: signal.candidate.sdpMLineIndex ?? undefined,
-          };
-          if (pc && pc.remoteDescription) {
-            await pc.addIceCandidate(init).catch(() => {});
-          } else {
-            const list = pendingIceMapRef.current.get(fromId) || [];
-            list.push(init);
-            pendingIceMapRef.current.set(fromId, list);
-          }
-        }
-      } catch {
-        // ignore malformed transient signal
-      } finally {
-        onSignalConsumed();
-      }
-    })();
-  }, [incomingSignal, call]);
-
-  // Call timer
+  // Call duration timer
   useEffect(() => {
     if (status !== 'connected') return;
     const id = window.setInterval(() => setElapsed((prev) => prev + 1), 1000);
@@ -575,21 +890,22 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const acceptIncoming = async () => {
     if (!call.remoteOfferSdp) return;
+    const myToken = sessionTokenRef.current;
+    stopRingtone();
     setStatus('connecting');
     const stream = await ensureLocalMedia(call.kind, facing);
-    if (!stream) return;
+    if (sessionTokenRef.current !== myToken) {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     const remoteTarget = call.isGroup ? call.fromId || call.peerId : call.peerId;
-    const pc = createPeerConnection(call, remoteTarget, stream);
+    const pc = createPeerConnection(call, remoteTarget, stream, myToken);
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: call.remoteOfferSdp });
-      const buffered = pendingIceMapRef.current.get(remoteTarget) || [];
-      for (const ice of buffered) {
-        await pc.addIceCandidate(ice).catch(() => {});
-      }
-      pendingIceMapRef.current.delete(remoteTarget);
+      await flushBufferedIce(remoteTarget, pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await onSendSignal({
+      await onSendSignalRef.current({
         targetId: remoteTarget,
         ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
         callId: call.callId,
@@ -597,8 +913,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         signalType: 'answer',
         sdp: answer.sdp,
       });
-    } catch {
-      setMediaError(lang === 'en' ? 'Failed to accept call.' : 'Gagal menerima panggilan.');
+      unlockRemoteAudio();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : '';
+      cleanupAll();
+      onEndRef.current(
+        msg || (lang === 'en' ? 'Failed to accept call.' : 'Gagal menerima panggilan.')
+      );
     }
   };
 
@@ -611,24 +932,24 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       ]);
       if (call.fromId && call.fromId !== currentUserId) targets.add(call.fromId);
       targets.forEach((tid) => {
-        void onSendSignal({
+        void onSendSignalRef.current({
           targetId: tid,
           ...(call.groupId ? { groupId: call.groupId } : {}),
           callId: call.callId,
           kind: call.kind,
           signalType: sigType,
-        });
+        }).catch(() => {});
       });
     } else {
-      void onSendSignal({
+      void onSendSignalRef.current({
         targetId: call.peerId,
         callId: call.callId,
         kind: call.kind,
         signalType: sigType,
-      });
+      }).catch(() => {});
     }
     cleanupAll();
-    onEnd(
+    onEndRef.current(
       sigType === 'reject'
         ? lang === 'en'
           ? 'Call declined.'
@@ -680,7 +1001,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         oldStream.removeTrack(t);
       });
       oldStream.addTrack(newTrack);
-      if (localVideoRef.current) localVideoRef.current.srcObject = oldStream;
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = oldStream;
+        playMediaSafe(localVideoRef.current);
+      }
     } catch {
       // ignore if single-camera desktop
     }
@@ -732,10 +1056,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   return (
     <div
+      data-xz-call-media="true"
       className="fixed inset-0 z-[120] bg-[#041d17]/97 backdrop-blur-xl flex flex-col justify-between p-4 sm:p-6 gap-4 text-white select-none"
       role="dialog"
       aria-modal="true"
       aria-label={call.kind === 'video' ? 'Video Call' : 'Voice Call'}
+      onClick={() => {
+        if (status === 'connected') unlockRemoteAudio();
+      }}
     >
       {/* Top Bar: P2P Badge + Group/Call Title + Live Timer */}
       <div className="relative z-30 flex flex-col items-center gap-2 pt-1 shrink-0">
@@ -749,9 +1077,24 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <span className="text-[12.5px] font-semibold text-emerald-200/85">· {statusText}</span>
         </div>
         {mediaError && (
-          <div className="mt-1 max-w-md text-xs bg-rose-500/25 border border-rose-300/40 text-rose-100 px-3.5 py-2 rounded-xl text-center">
+          <div className="mt-1 max-w-md text-xs bg-amber-500/20 border border-amber-300/40 text-amber-100 px-3.5 py-2 rounded-xl text-center">
             {mediaError}
           </div>
+        )}
+        {slowNotice && (
+          <div className="mt-0.5 max-w-md text-[11.5px] bg-sky-500/20 border border-sky-300/35 text-sky-100 px-3.5 py-1.5 rounded-xl text-center">
+            {slowNotice}
+          </div>
+        )}
+        {audioBlocked && (
+          <button
+            type="button"
+            onClick={unlockRemoteAudio}
+            className="mt-1 inline-flex items-center gap-1.5 text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-white px-3.5 py-1.5 rounded-full shadow cursor-pointer"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            <span>{lang === 'en' ? 'Tap to enable audio' : 'Ketuk untuk aktifkan suara'}</span>
+          </button>
         )}
       </div>
 
@@ -779,17 +1122,21 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/80">
                   {camOff ? <VideoOff className="w-4 h-4" /> : null}
                   <span>
-                    {camOff
+                    {listenOnly
                       ? lang === 'en'
-                        ? 'Camera off'
-                        : 'Kamera dimatikan'
-                      : status === 'ringing'
+                        ? 'Listen-only mode'
+                        : 'Mode dengar saja'
+                      : camOff
                         ? lang === 'en'
-                          ? 'Answer to start camera'
-                          : 'Angkat untuk menyalakan kamera'
-                        : lang === 'en'
-                          ? 'Opening camera…'
-                          : 'Membuka kamera…'}
+                          ? 'Camera off'
+                          : 'Kamera dimatikan'
+                        : status === 'ringing'
+                          ? lang === 'en'
+                            ? 'Answer to start camera'
+                            : 'Angkat untuk menyalakan kamera'
+                          : lang === 'en'
+                            ? 'Opening camera…'
+                            : 'Membuka kamera…'}
                   </span>
                 </div>
               </div>
@@ -838,7 +1185,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               autoPlay
               playsInline
               ref={(el) => {
-                if (el && el.srcObject !== stream) el.srcObject = stream;
+                if (el && el.srcObject !== stream) {
+                  el.srcObject = stream;
+                  playMediaSafe(el);
+                }
               }}
             />
           ))}
@@ -854,7 +1204,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                   <div className="text-sm font-extrabold truncate max-w-[140px]">
                     {lang === 'en' ? 'You' : 'Anda'}
                   </div>
-                  <div className="text-[11px] text-emerald-200/80">{muted ? 'Mute' : 'Aktif'}</div>
+                  <div className="text-[11px] text-emerald-200/80">
+                    {listenOnly ? (lang === 'en' ? 'Listen only' : 'Dengar saja') : muted ? 'Mute' : 'Aktif'}
+                  </div>
                 </div>
               </div>
               {groupMemberTargets.map((mid) => {
@@ -931,8 +1283,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <button
               type="button"
               onClick={toggleMute}
+              disabled={listenOnly}
               aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-              className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer ${
+              className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer disabled:opacity-40 ${
                 muted ? 'bg-white text-slate-900 border-white' : 'bg-white/15 hover:bg-white/25 text-white border-white/25'
               }`}
             >
@@ -943,8 +1296,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 <button
                   type="button"
                   onClick={toggleCam}
+                  disabled={listenOnly}
                   aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
-                  className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer ${
+                  className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center border transition cursor-pointer disabled:opacity-40 ${
                     camOff ? 'bg-white text-slate-900 border-white' : 'bg-white/15 hover:bg-white/25 text-white border-white/25'
                   }`}
                 >
@@ -953,8 +1307,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 <button
                   type="button"
                   onClick={() => void flipCamera()}
+                  disabled={listenOnly}
                   aria-label="Flip camera"
-                  className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-white/15 hover:bg-white/25 text-white border border-white/25 flex items-center justify-center transition cursor-pointer"
+                  className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-white/15 hover:bg-white/25 text-white border border-white/25 flex items-center justify-center transition cursor-pointer disabled:opacity-40"
                 >
                   <RefreshCw className="w-5 h-5" />
                 </button>

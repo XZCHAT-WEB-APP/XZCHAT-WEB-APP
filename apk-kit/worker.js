@@ -48,7 +48,7 @@ const AI_MODELS = [
   { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', desc: 'Ringan & hemat kuota' },
 ];
 
-const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbB67e9D8SDp7sB8iC2Y';
+const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb9G6D71yT2AUCr8ey2c';
 const OFFICIAL_GROUP_ID = 'grp_xz_official';
 const OFFICIAL_GROUP_NAME = 'XZ OFFICIAL';
 const MAX_MEDIA_RELAY_BYTES = 300 * 1024 * 1024;
@@ -210,6 +210,7 @@ function applySecurityHeaders(response) {
   headers.set('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self), payment=(), usb=()');
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   headers.set('X-Permitted-Cross-Domain-Policies', 'none');
+  headers.set('X-Download-Options', 'noopen');
   headers.set('Cross-Origin-Resource-Policy', 'same-origin');
   headers.set('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   headers.set(
@@ -899,8 +900,86 @@ function jsonRes(payload, status, cors, extraHeaders = {}) {
       'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
       'Cross-Origin-Resource-Policy': 'same-origin',
       'X-Permitted-Cross-Domain-Policies': 'none',
+      'X-Download-Options': 'noopen',
     },
   });
+}
+
+const CALL_ID_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
+
+async function getMaintenanceInfo(kv) {
+  let parsed = null;
+  try {
+    const raw = await kv.get('sys_maintenance');
+    if (raw) parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  const enabled = Boolean(parsed?.enabled);
+  const message =
+    typeof parsed?.message === 'string' && parsed.message.trim()
+      ? parsed.message.trim()
+      : 'System sedang maintenance. Tunggu info di saluran WhatsApp resmi.';
+  return {
+    enabled,
+    message,
+    updatedAt: typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : null,
+    whatsappChannelUrl: WHATSAPP_CHANNEL_URL,
+  };
+}
+
+function buildIceServersFromEnv(env) {
+  const rawUrls = String(env.TURN_URLS || env.VITE_TURN_URLS || '').trim();
+  if (!rawUrls) return [];
+  const urls = rawUrls
+    .split(',')
+    .map((u) => u.trim())
+    .filter((u) => /^(stun|stuns|turn|turns):/i.test(u));
+  if (urls.length === 0) return [];
+  const username = String(env.TURN_USERNAME || '').trim();
+  const credential = String(env.TURN_CREDENTIAL || '').trim();
+  return [
+    {
+      urls,
+      ...(username ? { username } : {}),
+      ...(credential ? { credential } : {}),
+    },
+  ];
+}
+
+async function writeCallSignalKv(kv, recipientId, event) {
+  const ts = String(event.at || Date.now()).padStart(14, '0');
+  const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
+  const key = `callsig_${recipientId}_${ts}_${rand}`;
+  await kv.put(key, JSON.stringify(event), { expirationTtl: 120 });
+}
+
+async function drainCallSignalsKv(kv, userId) {
+  const prefix = `callsig_${userId}_`;
+  const listed = await kv.list({ prefix, limit: 100 });
+  const keys = (listed.keys || []).map((k) => k.name).sort();
+  if (keys.length === 0) return [];
+  const entries = await Promise.all(
+    keys.map(async (k) => {
+      try {
+        const raw = await kv.get(k);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  await Promise.all(keys.map((k) => kv.delete(k).catch(() => {})));
+  return entries.filter(Boolean);
+}
+
+async function allowCallOfferKv(kv, senderId, targetId) {
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  const k = `calloffer_${senderId}_${targetId}_${minuteBucket}`;
+  const count = parseInt((await kv.get(k)) || '0', 10);
+  if (count >= 8) return false;
+  await kv.put(k, String(count + 1), { expirationTtl: 120 });
+  return true;
 }
 
 function extractToken(request) {
@@ -1099,6 +1178,8 @@ export default {
 
       if (path === '/api/config' && request.method === 'GET') {
         const storedPortalHash = await env.LIMIT_KV.get('sys_portal_hash');
+        const iceServers = buildIceServersFromEnv(env);
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
         return jsonRes(
           {
             googleClientId: String(env.VITE_GOOGLE_CLIENT_ID || env.GOOGLE_CLIENT_ID || '').trim(),
@@ -1106,11 +1187,18 @@ export default {
             whatsappChannelUrl: WHATSAPP_CHANNEL_URL,
             aiModels: AI_MODELS,
             portalConfigured: Boolean(getPortalPasscode(env)) || Boolean(storedPortalHash),
+            maintenance,
+            ...(iceServers.length > 0 ? { iceServers } : {}),
             teamClaimAvailable: { owner: false, kanan: false, kiri: false },
           },
           200,
           cors
         );
+      }
+
+      if (path === '/api/maintenance/status' && request.method === 'GET') {
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
+        return jsonRes(maintenance, 200, cors);
       }
 
       // CAPTCHA challenge
@@ -1128,13 +1216,29 @@ export default {
 
       // Session check
       if (path === '/api/auth/session' && request.method === 'GET') {
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
         const sess = await getSessionUser(request, env, secret);
         if (!sess) {
-          return jsonRes({ authenticated: false, user: null }, 200, cors);
+          return jsonRes(
+            {
+              authenticated: false,
+              ...(maintenance.enabled ? { maintenance: true, maintenanceInfo: maintenance } : {}),
+              user: null,
+            },
+            200,
+            cors
+          );
         }
         if (isUserBanned(sess.user)) {
           return jsonRes(
             { authenticated: false, banned: true, ban: buildBanInfo(sess.user), user: null },
+            200,
+            cors
+          );
+        }
+        if (maintenance.enabled && sess.user.role === 'MEMBER') {
+          return jsonRes(
+            { authenticated: false, maintenance: true, maintenanceInfo: maintenance, user: null },
             200,
             cors
           );
@@ -1148,6 +1252,10 @@ export default {
 
       // Register member
       if (path === '/api/auth/register' && request.method === 'POST') {
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
+        if (maintenance.enabled) {
+          return jsonRes({ error: maintenance.message, maintenance: true, maintenanceInfo: maintenance }, 503, cors);
+        }
         if (!(await checkKvRateLimit(env.LIMIT_KV, `reg_${ip}`, 15))) {
           return jsonRes({ error: 'Terlalu banyak percobaan. Tunggu sebentar.' }, 429, cors);
         }
@@ -1219,6 +1327,10 @@ export default {
             403,
             cors
           );
+        }
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
+        if (maintenance.enabled) {
+          return jsonRes({ error: maintenance.message, maintenance: true, maintenanceInfo: maintenance }, 503, cors);
         }
         user.lastLoginAt = Date.now();
         await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
@@ -1411,6 +1523,10 @@ export default {
             await env.LIMIT_KV.put(`email_${email}`, id);
           }
         }
+        const maintenance = await getMaintenanceInfo(env.LIMIT_KV);
+        if (maintenance.enabled && user.role === 'MEMBER') {
+          return jsonRes({ error: maintenance.message, maintenance: true, maintenanceInfo: maintenance }, 503, cors);
+        }
         await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
         await ensureOfficialGroupKv(env.LIMIT_KV, user.id);
         const token = await issueSessionToken(secret, user);
@@ -1444,6 +1560,14 @@ export default {
           cors
         );
       }
+      const maintenanceState = await getMaintenanceInfo(env.LIMIT_KV);
+      if (maintenanceState.enabled && sess.user.role === 'MEMBER') {
+        return jsonRes(
+          { error: maintenanceState.message, maintenance: true, maintenanceInfo: maintenanceState },
+          503,
+          cors
+        );
+      }
       // Strict CSRF guard on cookie-authenticated mutations
       const usedBearer = (request.headers.get('Authorization') || '').startsWith('Bearer ');
       if (!usedBearer && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
@@ -1467,6 +1591,24 @@ export default {
         }
       }
       const user = sess.user;
+
+      if (path === '/api/owner/maintenance' && request.method === 'POST') {
+        if (user.role !== 'OWNER') {
+          return jsonRes({ error: 'Fitur Maintenance hanya untuk Owner.' }, 403, cors);
+        }
+        const body = await request.json();
+        const enabled = Boolean(body.enabled);
+        const rawMsg = typeof body.message === 'string' ? cleanText(body.message, 220) : '';
+        const prev = await getMaintenanceInfo(env.LIMIT_KV);
+        const nextState = {
+          enabled,
+          message: rawMsg || (enabled && prev.message ? prev.message : ''),
+          updatedAt: Date.now(),
+          updatedBy: user.id,
+        };
+        await env.LIMIT_KV.put('sys_maintenance', JSON.stringify(nextState));
+        return jsonRes({ ok: true, maintenance: await getMaintenanceInfo(env.LIMIT_KV) }, 200, cors);
+      }
 
       if (path === '/api/auth/me' && request.method === 'GET') {
         return jsonRes({ user: await serializeUser(env.LIMIT_KV, user) }, 200, cors);
@@ -2285,33 +2427,39 @@ export default {
         return jsonRes({ ok: true }, 200, cors);
       }
 
-      // Encrypted WebRTC P2P & Group Call Signaling (ephemeral KV queue)
+      // Encrypted WebRTC P2P & Group Call Signaling (atomic per-signal KV keys — zero race overwrites!)
       if (path === '/api/calls/signal' && request.method === 'POST') {
-        if (!(await checkKvRateLimit(env.LIMIT_KV, `call_${user.id}`, 120))) {
+        if (!(await checkKvRateLimit(env.LIMIT_KV, `call_${user.id}`, 300))) {
           return jsonRes({ error: 'Terlalu banyak sinyal panggilan.' }, 429, cors);
         }
         const body = await request.json();
-        const callId = cleanText(body.callId, 64);
+        const callId = typeof body.callId === 'string' ? body.callId.trim() : '';
         const kind = body.kind === 'video' ? 'video' : 'voice';
         const signalType = String(body.signalType || '');
         const groupId = typeof body.groupId === 'string' && body.groupId.trim().startsWith('grp_') ? body.groupId.trim() : '';
-        if (!callId || !['offer', 'answer', 'ice', 'ringing', 'reject', 'hangup'].includes(signalType)) {
+        if (!CALL_ID_PATTERN.test(callId) || !['offer', 'answer', 'ice', 'ringing', 'reject', 'hangup'].includes(signalType)) {
           return jsonRes({ error: 'Sinyal panggilan tidak valid.' }, 400, cors);
         }
         const callSignal = { callId, kind, signalType, ...(groupId ? { groupId } : {}) };
-        if (typeof body.sdp === 'string' && body.sdp.length <= 24_000) {
+        if (signalType === 'offer' || signalType === 'answer') {
+          if (typeof body.sdp !== 'string' || body.sdp.length > 24_000 || !body.sdp.trimStart().startsWith('v=0')) {
+            return jsonRes({ error: 'Payload SDP panggilan tidak valid.' }, 400, cors);
+          }
           callSignal.sdp = body.sdp;
         }
-        if (body.candidate && typeof body.candidate === 'object') {
+        if (signalType === 'ice' && body.candidate && typeof body.candidate === 'object') {
           const c = body.candidate;
-          if (typeof c.candidate === 'string' && c.candidate.length <= 2048) {
+          if (typeof c.candidate === 'string' && c.candidate.length <= 2048 && c.candidate.startsWith('candidate:')) {
             callSignal.candidate = {
               candidate: c.candidate,
               sdpMid: typeof c.sdpMid === 'string' ? c.sdpMid.slice(0, 32) : null,
               sdpMLineIndex: typeof c.sdpMLineIndex === 'number' && Number.isInteger(c.sdpMLineIndex) && c.sdpMLineIndex >= 0 ? c.sdpMLineIndex : null,
             };
+          } else {
+            return jsonRes({ error: 'Kandidat ICE tidak valid.' }, 400, cors);
           }
         }
+        const randSuffix = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
         if (groupId) {
           const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
           if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
@@ -2324,17 +2472,18 @@ export default {
             rawTarget && rawTarget !== groupId && rawTarget !== user.id && grp.members.includes(rawTarget)
               ? [rawTarget]
               : grp.members.filter((mid) => mid !== user.id && mid !== SYSTEM_BOT_ID);
+          if (signalType === 'offer' && !(await allowCallOfferKv(env.LIMIT_KV, user.id, groupId))) {
+            return jsonRes({ error: 'Terlalu sering memulai panggilan. Tunggu sebentar.' }, 429, cors);
+          }
           const now = Date.now();
           let delivered = 0;
           for (const rid of recipients) {
             const targetUser = await getUser(env.LIMIT_KV, rid);
             if (!targetUser || isUserBanned(targetUser)) continue;
             if (Array.isArray(targetUser.blockedIds) && targetUser.blockedIds.includes(user.id)) continue;
-            const qKey = `relay_${rid}`;
-            const queue = JSON.parse((await env.LIMIT_KV.get(qKey)) || '[]');
-            queue.push({
+            await writeCallSignalKv(env.LIMIT_KV, rid, {
               fromId: user.id,
-              msgId: `call_${callId}_${now.toString(36)}_${rid}`,
+              msgId: `call_${callId}_${now.toString(36)}_${randSuffix}_${rid}`,
               p2pType: 'call_signal',
               isGroup: true,
               groupId,
@@ -2342,7 +2491,6 @@ export default {
               callSignal,
               at: now,
             });
-            await env.LIMIT_KV.put(qKey, JSON.stringify(queue.slice(-200)), { expirationTtl: 3600 });
             delivered += 1;
           }
           return jsonRes({ ok: true, groupId, recipients: delivered }, 200, cors);
@@ -2356,16 +2504,20 @@ export default {
         if (Array.isArray(targetUser.blockedIds) && targetUser.blockedIds.includes(user.id)) {
           return jsonRes({ error: 'Panggilan tidak dapat terhubung karena Anda diblokir.' }, 403, cors);
         }
-        const qKey = `relay_${check.targetId}`;
-        const queue = JSON.parse((await env.LIMIT_KV.get(qKey)) || '[]');
-        queue.push({
+        if (isUserBanned(targetUser)) {
+          return jsonRes({ error: 'Pengguna sedang tidak dapat menerima panggilan.' }, 403, cors);
+        }
+        if (signalType === 'offer' && !(await allowCallOfferKv(env.LIMIT_KV, user.id, check.targetId))) {
+          return jsonRes({ error: 'Terlalu sering memanggil pengguna ini. Tunggu sebentar.' }, 429, cors);
+        }
+        const now = Date.now();
+        await writeCallSignalKv(env.LIMIT_KV, check.targetId, {
           fromId: user.id,
-          msgId: `call_${callId}_${Date.now().toString(36)}`,
+          msgId: `call_${callId}_${now.toString(36)}_${randSuffix}`,
           p2pType: 'call_signal',
           callSignal,
-          at: Date.now(),
+          at: now,
         });
-        await env.LIMIT_KV.put(qKey, JSON.stringify(queue.slice(-200)), { expirationTtl: 3600 });
         return jsonRes({ ok: true }, 200, cors);
       }
 
@@ -2917,11 +3069,16 @@ export default {
         return jsonRes({ ok: true, msgId }, 200, cors);
       }
 
-      // Sync queue + groups + typing + fresh user quota
+      // Sync queue + atomic call signals + groups + typing + fresh user quota
       if (path === '/api/messages/sync' && request.method === 'GET') {
         const qKey = `relay_${user.id}`;
-        const incoming = JSON.parse((await env.LIMIT_KV.get(qKey)) || '[]');
-        if (incoming.length > 0) await env.LIMIT_KV.delete(qKey);
+        const [callIncoming, rawQueue] = await Promise.all([
+          drainCallSignalsKv(env.LIMIT_KV, user.id),
+          env.LIMIT_KV.get(qKey),
+        ]);
+        const relayIncoming = JSON.parse(rawQueue || '[]');
+        if (relayIncoming.length > 0) await env.LIMIT_KV.delete(qKey);
+        const incoming = callIncoming.length > 0 ? [...callIncoming, ...relayIncoming] : relayIncoming;
         const activeChatWith = String(url.searchParams.get('activeChatWith') || '').trim();
         let isPartnerTyping = false;
         const typingPeers = [];

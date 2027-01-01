@@ -28,12 +28,20 @@ interface AuthScreenProps {
   lang: AppLang;
   onChangeLang: (next: AppLang) => void;
   onAuthenticated: (user: UserProfile) => void;
+  initialMode?: 'user' | 'team';
+  onBackToMaintenance?: () => void;
 }
 
-export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
+export function AuthScreen({
+  config,
+  lang,
+  onAuthenticated,
+  initialMode,
+  onBackToMaintenance,
+}: AuthScreenProps) {
   const t = I18N[lang];
   const [mode, setMode] = useState<'user' | 'team'>(() =>
-    window.location.hash === '#tim' ? 'team' : 'user'
+    initialMode === 'team' || window.location.hash === '#tim' ? 'team' : 'user'
   );
   const [userTab, setUserTab] = useState<'in' | 'up'>('in');
 
@@ -352,15 +360,23 @@ export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
               <button
                 type="button"
                 onClick={() => {
-                  setMode('user');
                   setPortalPass('');
                   setPortalToken('');
                   setError('');
                   setCaptchaReset((n) => n + 1);
+                  if (onBackToMaintenance) {
+                    onBackToMaintenance();
+                  } else {
+                    setMode('user');
+                  }
                 }}
                 className="text-[13px] font-bold text-[#9ad8ff] underline underline-offset-4 hover:text-white cursor-pointer py-1.5"
               >
-                {t.backToUserLogin}
+                {onBackToMaintenance
+                  ? lang === 'en'
+                    ? 'Back to Maintenance'
+                    : 'Kembali ke Maintenance'
+                  : t.backToUserLogin}
               </button>
             </div>
           </form>
@@ -382,7 +398,9 @@ export function AuthScreen({ config, lang, onAuthenticated }: AuthScreenProps) {
             <div className="text-[11px] font-extrabold tracking-[0.14em] text-[#7fd4ff] uppercase mb-1">
               {t.teamPortalTag}
             </div>
-            <h1 className="text-[28px] font-extrabold text-white tracking-tight">{t.teamPortalTitle}</h1>
+            <h1 className="text-[24px] sm:text-[26px] font-extrabold text-white tracking-tight leading-tight">
+              Login Owner / Tangan Kanan Kiri
+            </h1>
             <p className="text-[13.5px] text-[#b9e4ff] mt-1">{t.teamPortalDesc}</p>
           </div>
 

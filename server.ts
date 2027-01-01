@@ -135,10 +135,18 @@ interface StoredRelayMessage {
   stickerMeta?: StickerMeta;
 }
 
+interface StoredMaintenanceState {
+  enabled: boolean;
+  message: string;
+  updatedAt: number | null;
+  updatedBy?: string;
+}
+
 interface StoreShape {
   sessionSecret?: string;
   portalPassHash?: string;
   portalPassSalt?: string;
+  maintenance?: StoredMaintenanceState;
   usersById: Record<string, StoredUser>;
   usernameToId: Record<string, string>;
   emailToId: Record<string, string>;
@@ -176,6 +184,24 @@ function parseStoreJson(filePath: string): StoreShape | null {
       sessionSecret: typeof parsed.sessionSecret === 'string' ? parsed.sessionSecret : undefined,
       portalPassHash: typeof parsed.portalPassHash === 'string' ? parsed.portalPassHash : undefined,
       portalPassSalt: typeof parsed.portalPassSalt === 'string' ? parsed.portalPassSalt : undefined,
+      maintenance:
+        parsed.maintenance && typeof parsed.maintenance === 'object'
+          ? {
+              enabled: Boolean(parsed.maintenance.enabled),
+              message:
+                typeof parsed.maintenance.message === 'string'
+                  ? parsed.maintenance.message.slice(0, 240)
+                  : '',
+              updatedAt:
+                typeof parsed.maintenance.updatedAt === 'number'
+                  ? parsed.maintenance.updatedAt
+                  : null,
+              updatedBy:
+                typeof parsed.maintenance.updatedBy === 'string'
+                  ? parsed.maintenance.updatedBy
+                  : undefined,
+            }
+          : undefined,
       usersById: parsed.usersById ?? {},
       usernameToId: parsed.usernameToId ?? {},
       emailToId: parsed.emailToId ?? {},
@@ -186,6 +212,7 @@ function parseStoreJson(filePath: string): StoreShape | null {
       globalDailyStats: parsed.globalDailyStats ?? {},
       revokedTokens: parsed.revokedTokens ?? {},
       mediaMeta: parsed.mediaMeta ?? {},
+      stories: Array.isArray(parsed.stories) ? parsed.stories : [],
     };
   } catch {
     return null;
@@ -921,6 +948,15 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     });
     return;
   }
+  const mState = getMaintenanceInfo();
+  if (mState.enabled && user.role === 'MEMBER') {
+    res.status(503).json({
+      error: mState.message || 'Sistem sedang dalam pemeliharaan. Coba lagi nanti.',
+      maintenance: true,
+      maintenanceInfo: mState,
+    });
+    return;
+  }
   // Strict CSRF guard for cookie-authenticated mutations
   const usedBearer = (req.headers.authorization || '').startsWith('Bearer ');
   if (!usedBearer && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
@@ -985,6 +1021,7 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/') || req.path === '/sw.js') {
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Vary', 'Origin');
   }
   if (req.path.startsWith('/assets/aistudio/')) {
     res.status(404).end();
@@ -992,6 +1029,76 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+const CALL_ID_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
+const CALL_SIGNAL_TTL_MS = 90_000;
+const callQueues = new Map<string, StoredRelayMessage[]>();
+const callOfferRateMap = new Map<string, number[]>();
+
+function pushCallSignal(recipientId: string, msg: StoredRelayMessage) {
+  const cutoff = Date.now() - CALL_SIGNAL_TTL_MS;
+  const existing = (callQueues.get(recipientId) || []).filter((e) => e.at >= cutoff);
+  existing.push(msg);
+  callQueues.set(recipientId, existing.length > 120 ? existing.slice(-120) : existing);
+}
+
+function drainCallSignals(recipientId: string): StoredRelayMessage[] {
+  const list = callQueues.get(recipientId);
+  if (!list || list.length === 0) return [];
+  callQueues.delete(recipientId);
+  const cutoff = Date.now() - CALL_SIGNAL_TTL_MS;
+  return list.filter((e) => e.at >= cutoff);
+}
+
+function allowCallOffer(senderId: string, targetId: string): boolean {
+  const key = `${senderId}::${targetId}`;
+  const now = Date.now();
+  const cutoff = now - 60_000;
+  const recent = (callOfferRateMap.get(key) || []).filter((t) => t > cutoff);
+  if (recent.length >= 8) return false;
+  recent.push(now);
+  callOfferRateMap.set(key, recent);
+  if (callOfferRateMap.size > 2000) {
+    for (const [k, v] of callOfferRateMap.entries()) {
+      if (v.every((t) => t <= cutoff)) callOfferRateMap.delete(k);
+    }
+  }
+  return true;
+}
+
+function getMaintenanceInfo() {
+  const m = store.maintenance;
+  const enabled = Boolean(m?.enabled);
+  const message =
+    typeof m?.message === 'string' && m.message.trim()
+      ? m.message.trim()
+      : 'System sedang maintenance. Tunggu info di saluran WhatsApp resmi.';
+  return {
+    enabled,
+    message,
+    updatedAt: typeof m?.updatedAt === 'number' ? m.updatedAt : null,
+    whatsappChannelUrl: WHATSAPP_CHANNEL_URL,
+  };
+}
+
+function buildIceServersFromEnv(): Array<{ urls: string | string[]; username?: string; credential?: string }> {
+  const rawUrls = (process.env.TURN_URLS || process.env.VITE_TURN_URLS || '').trim();
+  if (!rawUrls) return [];
+  const urls = rawUrls
+    .split(',')
+    .map((u) => u.trim())
+    .filter((u) => /^(stun|stuns|turn|turns):/i.test(u));
+  if (urls.length === 0) return [];
+  const username = (process.env.TURN_USERNAME || '').trim();
+  const credential = (process.env.TURN_CREDENTIAL || '').trim();
+  return [
+    {
+      urls,
+      ...(username ? { username } : {}),
+      ...(credential ? { credential } : {}),
+    },
+  ];
+}
 
 // Lightweight in-memory sliding-window rate limiter
 function createRateLimiter(maxRequests: number, windowMs: number) {
@@ -1030,7 +1137,7 @@ app.use('/api/messages', createRateLimiter(180, 60_000));
 app.use('/api/groups', createRateLimiter(120, 60_000));
 app.use('/api/team', createRateLimiter(30, 60_000));
 app.use('/api/media', createRateLimiter(300, 60_000));
-app.use('/api/calls', createRateLimiter(120, 60_000));
+app.use('/api/calls', createRateLimiter(300, 60_000));
 app.use('/api/ai', createRateLimiter(30, 60_000));
 
 const defaultJsonParser = express.json({ limit: '8mb' });
@@ -1047,18 +1154,46 @@ app.use((req, res, next) => {
 
 // Public client config (no private secrets)
 app.get('/api/config', (_req, res) => {
+  const iceServers = buildIceServersFromEnv();
   res.json({
     googleClientId: (process.env.VITE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || '').trim(),
     turnstileSiteKey: (process.env.VITE_TURNSTILE_SITE_KEY || '').trim(),
     whatsappChannelUrl: WHATSAPP_CHANNEL_URL,
     aiModels: AI_MODELS,
     portalConfigured: isPortalConfigured(),
+    maintenance: getMaintenanceInfo(),
+    ...(iceServers.length > 0 ? { iceServers } : {}),
     teamClaimAvailable: {
       owner: false,
       kanan: false,
       kiri: false,
     },
   });
+});
+
+// Public live Maintenance status check (always fresh, never cached)
+app.get('/api/maintenance/status', (_req, res) => {
+  res.json(getMaintenanceInfo());
+});
+
+// Owner-only Maintenance mode toggle
+app.post('/api/owner/maintenance', requireAuth, (req: AuthedRequest, res) => {
+  if (req.user!.role !== 'OWNER') {
+    res.status(403).json({ error: 'Fitur Maintenance hanya untuk Owner.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const enabled = Boolean(body.enabled);
+  const rawMsg = typeof body.message === 'string' ? cleanText(body.message, 220) : '';
+  const prevMsg = store.maintenance?.message || '';
+  store.maintenance = {
+    enabled,
+    message: rawMsg || (enabled ? prevMsg : ''),
+    updatedAt: Date.now(),
+    updatedBy: req.user!.id,
+  };
+  persistStore();
+  res.json({ ok: true, maintenance: getMaintenanceInfo() });
 });
 
 // Anti-bot CAPTCHA challenge generator
@@ -1080,6 +1215,15 @@ app.get('/api/captcha/challenge', (_req, res) => {
 
 // Register regular member account
 app.post('/api/auth/register', async (req, res) => {
+  const mState = getMaintenanceInfo();
+  if (mState.enabled) {
+    res.status(503).json({
+      error: mState.message,
+      maintenance: true,
+      maintenanceInfo: mState,
+    });
+    return;
+  }
   const body = (req.body || {}) as Record<string, unknown>;
   const captchaCheck = await verifyCaptchaPayload(req, body);
   if (!captchaCheck.ok) {
@@ -1178,6 +1322,16 @@ app.post('/api/auth/login', async (req, res) => {
       error: formatBanError(user),
       banned: true,
       ban: buildBanInfo(user),
+    });
+    return;
+  }
+
+  const mState = getMaintenanceInfo();
+  if (mState.enabled) {
+    res.status(503).json({
+      error: mState.message,
+      maintenance: true,
+      maintenanceInfo: mState,
     });
     return;
   }
@@ -1394,6 +1548,15 @@ app.post('/api/auth/google', async (req, res) => {
         ensureOfficialGroup(id);
       }
     }
+    const mState = getMaintenanceInfo();
+    if (mState.enabled && user.role === 'MEMBER') {
+      res.status(503).json({
+        error: mState.message,
+        maintenance: true,
+        maintenanceInfo: mState,
+      });
+      return;
+    }
     ensureOfficialGroup(user.id);
     persistStore();
     const token = issueSession(res, user, req);
@@ -1404,21 +1567,34 @@ app.post('/api/auth/google', async (req, res) => {
 });
 
 app.get('/api/auth/session', (req: Request, res: Response) => {
+  const mState = getMaintenanceInfo();
   const token = extractToken(req);
   if (!token) {
-    res.json({ authenticated: false, user: null });
+    res.json({
+      authenticated: false,
+      ...(mState.enabled ? { maintenance: true, maintenanceInfo: mState } : {}),
+      user: null,
+    });
     return;
   }
   const payload = verifyToken<{ uid: string; jti: string; exp: number }>(token);
   if (!payload || payload.exp < Date.now() || store.revokedTokens[payload.jti]) {
     clearSessionCookie(res, req);
-    res.json({ authenticated: false, user: null });
+    res.json({
+      authenticated: false,
+      ...(mState.enabled ? { maintenance: true, maintenanceInfo: mState } : {}),
+      user: null,
+    });
     return;
   }
   const user = store.usersById[payload.uid];
   if (!user) {
     clearSessionCookie(res, req);
-    res.json({ authenticated: false, user: null });
+    res.json({
+      authenticated: false,
+      ...(mState.enabled ? { maintenance: true, maintenanceInfo: mState } : {}),
+      user: null,
+    });
     return;
   }
   if (isUserBanned(user)) {
@@ -1426,6 +1602,15 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
       authenticated: false,
       banned: true,
       ban: buildBanInfo(user),
+      user: null,
+    });
+    return;
+  }
+  if (mState.enabled && user.role === 'MEMBER') {
+    res.json({
+      authenticated: false,
+      maintenance: true,
+      maintenanceInfo: mState,
       user: null,
     });
     return;
@@ -2481,12 +2666,12 @@ app.post('/api/messages/typing', requireAuth, (req: AuthedRequest, res) => {
 // ================= ENCRYPTED WEBRTC P2P & GROUP CALL SIGNALING =================
 app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
-  const callId = cleanText(body.callId, 64);
+  const callId = typeof body.callId === 'string' ? body.callId.trim() : '';
   const kind = body.kind === 'video' ? 'video' : 'voice';
   const signalType = String(body.signalType || '');
   const groupId = typeof body.groupId === 'string' && body.groupId.trim().startsWith('grp_') ? body.groupId.trim() : '';
 
-  if (!callId || !['offer', 'answer', 'ice', 'ringing', 'reject', 'hangup'].includes(signalType)) {
+  if (!CALL_ID_PATTERN.test(callId) || !['offer', 'answer', 'ice', 'ringing', 'reject', 'hangup'].includes(signalType)) {
     res.status(400).json({ error: 'Sinyal panggilan tidak valid.' });
     return;
   }
@@ -2497,19 +2682,28 @@ app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
     signalType: signalType as CallSignalData['signalType'],
     ...(groupId ? { groupId } : {}),
   };
-  if (typeof body.sdp === 'string' && body.sdp.length <= 24_000) {
+  if (signalType === 'offer' || signalType === 'answer') {
+    if (typeof body.sdp !== 'string' || body.sdp.length > 24_000 || !body.sdp.trimStart().startsWith('v=0')) {
+      res.status(400).json({ error: 'Payload SDP panggilan tidak valid.' });
+      return;
+    }
     callSignal.sdp = body.sdp;
   }
-  if (body.candidate && typeof body.candidate === 'object') {
+  if (signalType === 'ice' && body.candidate && typeof body.candidate === 'object') {
     const c = body.candidate as Record<string, unknown>;
-    if (typeof c.candidate === 'string' && c.candidate.length <= 2048) {
+    if (typeof c.candidate === 'string' && c.candidate.length <= 2048 && c.candidate.startsWith('candidate:')) {
       callSignal.candidate = {
         candidate: c.candidate,
         sdpMid: typeof c.sdpMid === 'string' ? c.sdpMid.slice(0, 32) : null,
         sdpMLineIndex: typeof c.sdpMLineIndex === 'number' && Number.isInteger(c.sdpMLineIndex) && c.sdpMLineIndex >= 0 ? c.sdpMLineIndex : null,
       };
+    } else {
+      res.status(400).json({ error: 'Kandidat ICE tidak valid.' });
+      return;
     }
   }
+
+  const randSuffix = crypto.randomBytes(4).toString('hex');
 
   if (groupId) {
     const grp = store.groups[groupId];
@@ -2527,13 +2721,19 @@ app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
         ? [rawTarget]
         : grp.members.filter((mid) => mid !== req.user!.id && mid !== SYSTEM_BOT_ID);
 
+    if (signalType === 'offer' && !allowCallOffer(req.user!.id, groupId)) {
+      res.status(429).json({ error: 'Terlalu sering memulai panggilan. Tunggu sebentar.' });
+      return;
+    }
+
     const now = Date.now();
+    let delivered = 0;
     for (const rid of recipients) {
-      if (!store.usersById[rid] || isBlockedBy(rid, req.user!.id) || isUserBanned(store.usersById[rid])) continue;
-      if (!store.inboxes[rid]) store.inboxes[rid] = [];
-      store.inboxes[rid].push({
+      const targetUser = store.usersById[rid];
+      if (!targetUser || isBlockedBy(rid, req.user!.id) || isUserBanned(targetUser)) continue;
+      pushCallSignal(rid, {
         fromId: req.user!.id,
-        msgId: `call_${callId}_${now.toString(36)}_${rid}`,
+        msgId: `call_${callId}_${now.toString(36)}_${randSuffix}_${rid}`,
         p2pType: 'call_signal',
         isGroup: true,
         groupId,
@@ -2541,12 +2741,9 @@ app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
         callSignal,
         at: now,
       });
-      if (store.inboxes[rid].length > 200) {
-        store.inboxes[rid] = store.inboxes[rid].slice(-200);
-      }
+      delivered += 1;
     }
-    persistStore();
-    res.json({ ok: true, groupId, recipients: recipients.length });
+    res.json({ ok: true, groupId, recipients: delivered });
     return;
   }
 
@@ -2556,7 +2753,8 @@ app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: check.error });
     return;
   }
-  if (!store.usersById[check.targetId] || check.targetId === SYSTEM_BOT_ID) {
+  const targetUser = store.usersById[check.targetId];
+  if (!targetUser || check.targetId === SYSTEM_BOT_ID) {
     res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
     return;
   }
@@ -2564,18 +2762,22 @@ app.post('/api/calls/signal', requireAuth, (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Panggilan tidak dapat terhubung karena Anda diblokir.' });
     return;
   }
-  if (!store.inboxes[check.targetId]) store.inboxes[check.targetId] = [];
-  store.inboxes[check.targetId].push({
+  if (isUserBanned(targetUser)) {
+    res.status(403).json({ error: 'Pengguna sedang tidak dapat menerima panggilan.' });
+    return;
+  }
+  if (signalType === 'offer' && !allowCallOffer(req.user!.id, check.targetId)) {
+    res.status(429).json({ error: 'Terlalu sering memanggil pengguna ini. Tunggu sebentar.' });
+    return;
+  }
+  const now = Date.now();
+  pushCallSignal(check.targetId, {
     fromId: req.user!.id,
-    msgId: `call_${callId}_${Date.now().toString(36)}`,
+    msgId: `call_${callId}_${now.toString(36)}_${randSuffix}`,
     p2pType: 'call_signal',
     callSignal,
-    at: Date.now(),
+    at: now,
   });
-  if (store.inboxes[check.targetId].length > 200) {
-    store.inboxes[check.targetId] = store.inboxes[check.targetId].slice(-200);
-  }
-  persistStore();
   res.json({ ok: true });
 });
 
@@ -3560,11 +3762,13 @@ app.get('/api/messages/sync', requireAuth, (req: AuthedRequest, res) => {
   const myId = req.user!.id;
   const activeChatWith = typeof req.query.activeChatWith === 'string' ? req.query.activeChatWith.trim() : '';
 
-  const incoming = store.inboxes[myId] || [];
-  if (incoming.length > 0) {
+  const callIncoming = drainCallSignals(myId);
+  const inboxIncoming = store.inboxes[myId] || [];
+  if (inboxIncoming.length > 0) {
     delete store.inboxes[myId];
     persistStore();
   }
+  const incoming = callIncoming.length > 0 ? [...callIncoming, ...inboxIncoming] : inboxIncoming;
 
   const typingPeers = getActiveTypingSenders(myId);
   ensureOfficialGroup(myId);

@@ -11,9 +11,10 @@ import {
   ShieldCheck,
   UserPlus,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
-import type { AppLang, TeamMemberSummary, UserProfile } from '../types/xzchat';
+import type { AppLang, MaintenanceInfo, TeamMemberSummary, UserProfile } from '../types/xzchat';
 import { getAvatarHue, getAvatarInitial } from '../utils/chatLogic';
 import { apiFetch, ApiError } from '../utils/api';
 import { RoleInlineLabel } from './BrandMark';
@@ -47,7 +48,7 @@ export function XPanelDialog({ open, user, lang, onClose, onToast }: XPanelDialo
   const isOwner = user.role === 'OWNER';
   const isTeam = isOwner || user.role === 'TANGAN_KANAN' || user.role === 'TANGAN_KIRI';
 
-  const [tab, setTab] = useState<'create' | 'ban' | 'users'>('create');
+  const [tab, setTab] = useState<'create' | 'ban' | 'users' | 'maintenance'>('create');
 
   // Create Account State (Available to OWNER, TANGAN_KANAN, TANGAN_KIRI)
   const [username, setUsername] = useState('');
@@ -74,23 +75,59 @@ export function XPanelDialog({ open, user, lang, onClose, onToast }: XPanelDialo
   const [total, setTotal] = useState(0);
   const [loadingMembers, setLoadingMembers] = useState(false);
 
+  // Maintenance State (Owner-only tab)
+  const [maintenance, setMaintenance] = useState<MaintenanceInfo | null>(null);
+  const [maintenanceMsg, setMaintenanceMsg] = useState('');
+  const [maintenanceBusy, setMaintenanceBusy] = useState(false);
+
   const loadOwnerData = useCallback(async () => {
     if (!isOwner) return;
     setLoadingMembers(true);
     try {
-      const [mRes, bRes] = await Promise.all([
+      const [mRes, bRes, mtRes] = await Promise.all([
         apiFetch<{ ok: boolean; total: number; members: TeamMemberSummary[] }>('/api/team/members'),
         apiFetch<{ ok: boolean; bans: BannedEntry[] }>('/api/owner/bans'),
+        apiFetch<MaintenanceInfo>('/api/maintenance/status', { cache: 'no-store' }),
       ]);
       setMembers(Array.isArray(mRes.members) ? mRes.members : []);
       setTotal(typeof mRes.total === 'number' ? mRes.total : mRes.members?.length || 0);
       setBans(Array.isArray(bRes.bans) ? bRes.bans : []);
+      setMaintenance(mtRes);
+      setMaintenanceMsg(mtRes.message || '');
     } catch (err) {
       onToast(err instanceof ApiError ? err.message : 'Gagal memuat data X Panel.');
     } finally {
       setLoadingMembers(false);
     }
   }, [isOwner, onToast]);
+
+  const handleToggleMaintenance = async (nextEnabled: boolean) => {
+    if (!isOwner) return;
+    setMaintenanceBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; maintenance: MaintenanceInfo }>(
+        '/api/owner/maintenance',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            enabled: nextEnabled,
+            message: maintenanceMsg.trim(),
+          }),
+        }
+      );
+      setMaintenance(res.maintenance);
+      setMaintenanceMsg(res.maintenance.message || '');
+      onToast(
+        res.maintenance.enabled
+          ? 'Mode Maintenance DIAKTIFKAN. Semua member dikunci sementara.'
+          : 'Mode Maintenance DIMATIKAN. XZChat kembali normal untuk semua pengguna.'
+      );
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Gagal mengubah status maintenance.');
+    } finally {
+      setMaintenanceBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (open && isTeam) {
@@ -262,28 +299,114 @@ export function XPanelDialog({ open, user, lang, onClose, onToast }: XPanelDialo
 
         {/* Owner-ONLY Tabs (Tangan Kanan / Kiri strictly see Create Account only!) */}
         {isOwner && (
-          <div className="flex gap-1.5 bg-white/60 p-1 rounded-2xl border border-white">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-white/60 p-1 rounded-2xl border border-white">
             {(
               [
                 ['create', 'Buat Akun', UserPlus],
-                ['ban', `Ban / Unban (${bans.length})`, Ban],
-                ['users', `Pengguna (${total})`, Users],
+                ['ban', `Ban (${bans.length})`, Ban],
+                ['users', `User (${total})`, Users],
+                ['maintenance', maintenance?.enabled ? 'Maint. ON' : 'Maintenance', Wrench],
               ] as const
             ).map(([k, label, Icon]) => (
               <button
                 key={k}
                 type="button"
                 onClick={() => setTab(k)}
-                className={`flex-1 min-h-[38px] rounded-xl text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                className={`min-h-[38px] rounded-xl text-[11.5px] font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer px-2 ${
                   tab === k
-                    ? 'bg-[#00684a] text-white shadow-sm'
-                    : 'text-[var(--ink-soft)] hover:bg-white/80'
+                    ? k === 'maintenance' && maintenance?.enabled
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'bg-[#00684a] text-white shadow-sm'
+                    : k === 'maintenance' && maintenance?.enabled
+                      ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                      : 'text-[var(--ink-soft)] hover:bg-white/80'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{label}</span>
               </button>
             ))}
+          </div>
+        )}
+
+        {/* TAB 4: OWNER-ONLY MAINTENANCE CONTROL */}
+        {isOwner && tab === 'maintenance' && (
+          <div className="flex flex-col gap-3.5">
+            <div
+              className={`rounded-2xl border p-4 flex flex-col gap-3 ${
+                maintenance?.enabled
+                  ? 'bg-amber-50 border-amber-300'
+                  : 'bg-white/80 border-white'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13.5px] font-extrabold text-[var(--ink)]">
+                  <Wrench
+                    className={`w-4.5 h-4.5 ${
+                      maintenance?.enabled ? 'text-amber-600' : 'text-[#00684a]'
+                    }`}
+                  />
+                  <span>Mode Maintenance XZChat</span>
+                </div>
+                <span
+                  className={`text-[10.5px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full ${
+                    maintenance?.enabled
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  {maintenance?.enabled ? 'AKTIF' : 'NONAKTIF'}
+                </span>
+              </div>
+
+              <p className="text-[12px] text-[var(--ink-soft)] leading-relaxed">
+                Saat <b>Maintenance AKTIF</b>, seluruh pengguna Member tidak dapat mengakses chat, panggilan, story, maupun AI dan otomatis diarahkan ke layar <b>MAINTENANCE</b>. Owner, Tangan Kanan, dan Tangan Kiri tetap bisa masuk melalui Portal Tim.
+              </p>
+
+              <div>
+                <label className="block text-[10.5px] font-extrabold uppercase tracking-wider text-[var(--ink-soft)] mb-1">
+                  Pesan Maintenance
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={220}
+                  value={maintenanceMsg}
+                  onChange={(e) => setMaintenanceMsg(e.target.value)}
+                  placeholder="System sedang maintenance. Tunggu info di saluran WhatsApp resmi."
+                  className="xz-field w-full rounded-xl px-3.5 py-2.5 text-[13px] font-semibold resize-none"
+                />
+              </div>
+
+              {maintenance?.updatedAt && (
+                <div className="text-[11px] font-semibold text-[var(--mute)]">
+                  Diperbarui:{' '}
+                  {new Date(maintenance.updatedAt).toLocaleString('id-ID', {
+                    dateStyle: 'medium',
+                    timeStyle: 'short',
+                  })}
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={maintenanceBusy}
+                onClick={() => void handleToggleMaintenance(!maintenance?.enabled)}
+                className={`min-h-[46px] rounded-xl text-[13.5px] font-extrabold inline-flex items-center justify-center gap-2 shadow-sm transition cursor-pointer disabled:opacity-60 ${
+                  maintenance?.enabled
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'bg-amber-600 hover:bg-amber-700 text-white'
+                }`}
+              >
+                <Wrench className="w-4 h-4" />
+                <span>
+                  {maintenanceBusy
+                    ? 'Menyimpan…'
+                    : maintenance?.enabled
+                      ? 'Matikan Maintenance (Buka Akses)'
+                      : 'Aktifkan Maintenance (Kunci Semua)'}
+                </span>
+              </button>
+            </div>
           </div>
         )}
 

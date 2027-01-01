@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { AppLang, BanInfo, ClientConfig, UserProfile } from './types/xzchat';
+import type {
+  AppLang,
+  BanInfo,
+  ClientConfig,
+  MaintenanceInfo,
+  UserProfile,
+} from './types/xzchat';
 import { AI_MODELS, WHATSAPP_CHANNEL_URL } from './utils/chatLogic';
 import { resolveDefaultLanguage, saveManualLanguage } from './utils/i18n';
 import {
   apiFetch,
   clearAuthToken,
   setBannedHandler,
+  setMaintenanceHandler,
   setUnauthorizedHandler,
 } from './utils/api';
 import { AuthScreen } from './components/AuthScreen';
 import { BannedScreen } from './components/BannedScreen';
+import { MaintenanceScreen } from './components/MaintenanceScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { SkyBackdrop } from './components/SkyBackdrop';
 import { XZLogo } from './components/BrandMark';
@@ -26,6 +34,8 @@ interface SessionResponse {
   authenticated: boolean;
   banned?: boolean;
   ban?: BanInfo;
+  maintenance?: boolean;
+  maintenanceInfo?: MaintenanceInfo;
   user: UserProfile | null;
 }
 
@@ -33,6 +43,8 @@ export default function App() {
   const [config, setConfig] = useState<ClientConfig>(FALLBACK_CONFIG);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [banInfo, setBanInfo] = useState<BanInfo | null>(null);
+  const [maintenanceInfo, setMaintenanceInfo] = useState<MaintenanceInfo | null>(null);
+  const [forceTeamPortal, setForceTeamPortal] = useState(false);
   const [lang, setLang] = useState<AppLang>(() => resolveDefaultLanguage(null));
   const [booting, setBooting] = useState(true);
 
@@ -64,9 +76,15 @@ export default function App() {
 
     let cancelled = false;
     (async () => {
+      let cfgMaintenance: MaintenanceInfo | null = null;
       try {
         const cfg = await apiFetch<ClientConfig>('/api/config');
-        if (!cancelled) setConfig(cfg);
+        if (!cancelled) {
+          setConfig(cfg);
+          if (cfg.maintenance?.enabled) {
+            cfgMaintenance = cfg.maintenance;
+          }
+        }
       } catch {
         // fallback config stays active
       }
@@ -76,14 +94,25 @@ export default function App() {
         if (cancelled) return;
         if (sess.banned && sess.ban) {
           setUser(null);
+          setMaintenanceInfo(null);
           setBanInfo(sess.ban);
         } else if (sess.authenticated && sess.user) {
           setBanInfo(null);
+          setMaintenanceInfo(null);
+          setForceTeamPortal(false);
           setUser(sess.user);
           setLang(resolveDefaultLanguage(sess.user.role));
+        } else if (sess.maintenance && sess.maintenanceInfo) {
+          setUser(null);
+          setMaintenanceInfo(sess.maintenanceInfo);
+        } else if (cfgMaintenance?.enabled) {
+          setUser(null);
+          setMaintenanceInfo(cfgMaintenance);
         }
       } catch {
-        // not logged in yet
+        if (!cancelled && cfgMaintenance?.enabled) {
+          setMaintenanceInfo(cfgMaintenance);
+        }
       } finally {
         if (!cancelled) setBooting(false);
       }
@@ -98,7 +127,16 @@ export default function App() {
     setBannedHandler((ban) => {
       if (!cancelled) {
         setUser(null);
+        setMaintenanceInfo(null);
+        setForceTeamPortal(false);
         setBanInfo(ban);
+      }
+    });
+
+    setMaintenanceHandler((info) => {
+      if (!cancelled) {
+        setUser(null);
+        setMaintenanceInfo(info);
       }
     });
 
@@ -106,11 +144,14 @@ export default function App() {
       cancelled = true;
       setUnauthorizedHandler(null);
       setBannedHandler(null);
+      setMaintenanceHandler(null);
     };
   }, []);
 
   const handleAuthenticated = (authedUser: UserProfile) => {
     setBanInfo(null);
+    setMaintenanceInfo(null);
+    setForceTeamPortal(false);
     setUser(authedUser);
     setLang(resolveDefaultLanguage(authedUser.role));
   };
@@ -129,6 +170,14 @@ export default function App() {
     clearAuthToken();
     setUser(null);
     setBanInfo(null);
+    setForceTeamPortal(false);
+    // Re-check maintenance status on logout so members stay locked if maintenance is active
+    try {
+      const m = await apiFetch<MaintenanceInfo>('/api/maintenance/status');
+      setMaintenanceInfo(m.enabled ? m : null);
+    } catch {
+      // ignore
+    }
   };
 
   const handleCheckBanStatus = useCallback(async (): Promise<boolean> => {
@@ -138,18 +187,58 @@ export default function App() {
         setBanInfo(sess.ban);
         return false;
       }
+      if (sess.maintenance && sess.maintenanceInfo) {
+        setBanInfo(null);
+        setUser(null);
+        setMaintenanceInfo(sess.maintenanceInfo);
+        return true;
+      }
       if (sess.authenticated && sess.user) {
         setBanInfo(null);
+        setMaintenanceInfo(null);
         setUser(sess.user);
         setLang(resolveDefaultLanguage(sess.user.role));
         return true;
       }
-      // Session expired or cleared while banned — return cleanly to login screen
       setBanInfo(null);
       setUser(null);
       return true;
     } catch {
       return false;
+    }
+  }, []);
+
+  const handleCheckMaintenanceStatus = useCallback(async (): Promise<{
+    stillMaintenance: boolean;
+    message?: string;
+  }> => {
+    try {
+      const status = await apiFetch<MaintenanceInfo>('/api/maintenance/status', {
+        cache: 'no-store',
+      });
+      if (status.enabled) {
+        setMaintenanceInfo(status);
+        return { stillMaintenance: true, message: status.message };
+      }
+      // Maintenance turned OFF! Clear lock and seamlessly check active session.
+      setMaintenanceInfo(null);
+      setForceTeamPortal(false);
+      try {
+        const sess = await apiFetch<SessionResponse>('/api/auth/session', {
+          cache: 'no-store',
+        });
+        if (sess.banned && sess.ban) {
+          setBanInfo(sess.ban);
+        } else if (sess.authenticated && sess.user) {
+          setUser(sess.user);
+          setLang(resolveDefaultLanguage(sess.user.role));
+        }
+      } catch {
+        // leave user on auth screen
+      }
+      return { stillMaintenance: false };
+    } catch {
+      return { stillMaintenance: true };
     }
   }, []);
 
@@ -171,6 +260,13 @@ export default function App() {
           onCheckStatus={handleCheckBanStatus}
           onLogout={() => void handleLogout()}
         />
+      ) : maintenanceInfo && !user && !forceTeamPortal ? (
+        <MaintenanceScreen
+          info={maintenanceInfo}
+          lang={lang}
+          onCheckStatus={handleCheckMaintenanceStatus}
+          onOpenTeamLogin={() => setForceTeamPortal(true)}
+        />
       ) : user ? (
         <ChatWorkspace
           user={user}
@@ -186,6 +282,8 @@ export default function App() {
           lang={lang}
           onChangeLang={handleChangeLang}
           onAuthenticated={handleAuthenticated}
+          initialMode={forceTeamPortal ? 'team' : 'user'}
+          onBackToMaintenance={forceTeamPortal ? () => setForceTeamPortal(false) : undefined}
         />
       )}
     </div>

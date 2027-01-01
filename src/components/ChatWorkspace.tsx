@@ -244,6 +244,131 @@ export function ChatWorkspace({
     Array.isArray(user.blockedIds) ? user.blockedIds : []
   );
   const [sidebarTab, setSidebarTab] = useState<'chat' | 'story'>('chat');
+  const [swipeOffsetPx, setSwipeOffsetPx] = useState(0);
+  const [isSwiping, setIsSwiping] = useState(false);
+  const swipeTrackRef = useRef<HTMLDivElement | null>(null);
+  const swipeWidthRef = useRef(360);
+  const swipeDidDragRef = useRef(false);
+  const swipeStateRef = useRef<{
+    active: boolean;
+    lockedAxis: 'none' | 'x' | 'y';
+    startX: number;
+    startY: number;
+    startAt: number;
+    lastX: number;
+    pointerId: number | null;
+  }>({
+    active: false,
+    lockedAxis: 'none',
+    startX: 0,
+    startY: 0,
+    startAt: 0,
+    lastX: 0,
+    pointerId: null,
+  });
+
+  const handleSidebarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('input, textarea, select, [data-no-swipe]')) return;
+    const width = swipeTrackRef.current?.clientWidth || 360;
+    swipeWidthRef.current = width;
+    swipeDidDragRef.current = false;
+    swipeStateRef.current = {
+      active: true,
+      lockedAxis: 'none',
+      startX: e.clientX,
+      startY: e.clientY,
+      startAt: performance.now(),
+      lastX: e.clientX,
+      pointerId: e.pointerId,
+    };
+  };
+
+  const handleSidebarPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+
+    if (st.lockedAxis === 'none') {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+        st.lockedAxis = 'x';
+        swipeDidDragRef.current = true;
+        setIsSwiping(true);
+        if (contactLongPressRef.current) {
+          window.clearTimeout(contactLongPressRef.current);
+          contactLongPressRef.current = null;
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if capture is unavailable
+        }
+      } else {
+        st.lockedAxis = 'y';
+        return;
+      }
+    }
+
+    if (st.lockedAxis !== 'x') return;
+    st.lastX = e.clientX;
+    // Rubber-band damping at edges (dragging right on Chat or left on Story)
+    const atLeftEdge = sidebarTab === 'chat' && dx > 0;
+    const atRightEdge = sidebarTab === 'story' && dx < 0;
+    const maxPull = swipeWidthRef.current;
+    const nextOffset = atLeftEdge || atRightEdge
+      ? dx * 0.22
+      : Math.max(-maxPull, Math.min(maxPull, dx));
+    setSwipeOffsetPx(nextOffset);
+  };
+
+  const finishSidebarSwipe = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (!st.active || (st.pointerId !== null && st.pointerId !== e.pointerId)) return;
+    const wasHorizontal = st.lockedAxis === 'x';
+    const dx = (e.clientX || st.lastX) - st.startX;
+    const elapsed = Math.max(1, performance.now() - st.startAt);
+    const velocity = dx / elapsed; // px per ms
+    const width = Math.max(1, swipeWidthRef.current);
+
+    if (wasHorizontal) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore release error
+      }
+      const threshold = width * 0.22;
+      if (sidebarTab === 'chat' && (dx < -threshold || velocity < -0.35)) {
+        setSidebarTab('story');
+      } else if (sidebarTab === 'story' && (dx > threshold || velocity > 0.35)) {
+        setSidebarTab('chat');
+      }
+      // Reset drag flag right after click capture cycle
+      window.setTimeout(() => {
+        swipeDidDragRef.current = false;
+      }, 60);
+    }
+
+    swipeStateRef.current.active = false;
+    swipeStateRef.current.lockedAxis = 'none';
+    swipeStateRef.current.pointerId = null;
+    setIsSwiping(false);
+    setSwipeOffsetPx(0);
+  };
+
+  const sidebarThumbProgress = Math.max(
+    0,
+    Math.min(
+      1,
+      (sidebarTab === 'story' ? 1 : 0) -
+        swipeOffsetPx / Math.max(1, swipeWidthRef.current)
+    )
+  );
+
   const [stories, setStories] = useState<StoryItem[]>([]);
   const [storyComposerOpen, setStoryComposerOpen] = useState(false);
   const [storyViewerAuthorId, setStoryViewerAuthorId] = useState<string | null>(null);
@@ -255,8 +380,10 @@ export function ChatWorkspace({
   >([]);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   const endedCallIdsRef = useRef<Set<string>>(new Set());
+  const syncNudgeRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     activeCallRef.current = activeCall;
+    if (syncNudgeRef.current) syncNudgeRef.current();
   }, [activeCall]);
   const [stickerOpen, setStickerOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
@@ -491,16 +618,22 @@ export function ChatWorkspace({
                 });
               }
             } else if (!currCall || currCall.callId === sig.callId) {
+              const savedCaller = contactsRef.current.find((c) => c.contactId === ev.fromId);
               if (!currCall) sendRingingAck();
               setActiveCall((curr) => {
                 if (curr && curr.callId !== sig.callId) return curr;
                 return curr ?? {
                   callId: sig.callId,
                   peerId: ev.fromId,
-                  peerName: TEAM_META[ev.fromId]?.name || `ID ${ev.fromId}`,
-                  peerAvatarFrame: TEAM_META[ev.fromId]
-                    ? resolveEffectiveAvatarFrame(TEAM_META[ev.fromId].role)
-                    : undefined,
+                  peerName:
+                    TEAM_META[ev.fromId]?.name ||
+                    savedCaller?.alias ||
+                    `ID ${ev.fromId}`,
+                  peerAvatarFrame:
+                    savedCaller?.avatarFrame ||
+                    (TEAM_META[ev.fromId]
+                      ? resolveEffectiveAvatarFrame(TEAM_META[ev.fromId].role)
+                      : undefined),
                   kind: sig.kind,
                   direction: 'incoming',
                   remoteOfferSdp: sig.sdp,
@@ -709,7 +842,7 @@ export function ChatWorkspace({
     const scheduleNext = () => {
       if (!active) return;
       if (pollTimer !== null) window.clearTimeout(pollTimer);
-      const delay = activeCallRef.current ? 1200 : 2000;
+      const delay = activeCallRef.current ? 900 : 1500;
       pollTimer = window.setTimeout(() => {
         void syncNow();
       }, delay);
@@ -762,6 +895,12 @@ export function ChatWorkspace({
       }
     };
 
+    syncNudgeRef.current = () => {
+      if (!active || inFlight) return;
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      void syncNow();
+    };
+
     const handleVisibility = () => {
       if (!document.hidden && active) {
         if (pollTimer !== null) window.clearTimeout(pollTimer);
@@ -773,6 +912,7 @@ export function ChatWorkspace({
     void syncNow();
     return () => {
       active = false;
+      syncNudgeRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibility);
       if (pollTimer !== null) window.clearTimeout(pollTimer);
       if (typingClearTimerRef.current !== null) {
@@ -2073,10 +2213,39 @@ export function ChatWorkspace({
           </div>
         </button>
 
-        {sidebarTab === 'chat' ? (
-          <>
-            {/* Search Bar + Filter Tabs */}
-            <div className="px-3 pb-2.5 grid gap-2">
+        {/* Smooth Swipeable 2-Pane Track [ Chat | Story ] */}
+        <div
+          ref={swipeTrackRef}
+          data-testid="sidebar-swipe-track"
+          data-active-tab={sidebarTab}
+          onPointerDown={handleSidebarPointerDown}
+          onPointerMove={handleSidebarPointerMove}
+          onPointerUp={finishSidebarSwipe}
+          onPointerCancel={finishSidebarSwipe}
+          onClickCapture={(e) => {
+            if (swipeDidDragRef.current) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+          className="flex-1 min-h-0 overflow-hidden relative select-none"
+          style={{ touchAction: 'pan-y' }}
+        >
+          <div
+            className={`flex w-[200%] h-full will-change-transform ${
+              isSwiping ? '' : 'transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            }`}
+            style={{
+              transform: `translate3d(calc(${sidebarTab === 'story' ? '-50%' : '0%'} + ${swipeOffsetPx}px), 0, 0)`,
+            }}
+          >
+            {/* Pane 1: Chat */}
+            <div
+              aria-hidden={sidebarTab !== 'chat'}
+              className="w-1/2 min-w-0 h-full flex flex-col shrink-0"
+            >
+              {/* Search Bar + Filter Tabs */}
+              <div className="px-3 pb-2.5 grid gap-2">
               <div className="relative">
                 <Search className="w-4 h-4 text-[var(--mute)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -2319,14 +2488,17 @@ export function ChatWorkspace({
               {t.emptyContacts}
             </div>
           )}
-        </div>
-          </>
-        ) : (
-          /* Dedicated Story View (grouped: 1 card per author!) */
-          <div className="flex-1 overflow-y-auto xz-scroll px-3 pb-28 flex flex-col gap-3">
-            <button
-              type="button"
-              onClick={() => setStoryComposerOpen(true)}
+              </div>
+            </div>
+
+            {/* Pane 2: Dedicated Story View (grouped: 1 card per author!) */}
+            <div
+              aria-hidden={sidebarTab !== 'story'}
+              className="w-1/2 min-w-0 h-full overflow-y-auto xz-scroll px-3 pb-28 flex flex-col gap-3 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setStoryComposerOpen(true)}
               className="w-full rounded-[22px] p-3.5 bg-gradient-to-r from-[#0a8a62] to-[#0284c7] text-white shadow-lg flex items-center gap-3.5 cursor-pointer hover:brightness-105 active:scale-[0.99] transition border border-white/40"
             >
               <span className="w-12 h-12 rounded-full bg-white/20 border-2 border-white flex items-center justify-center shrink-0">
@@ -2437,24 +2609,34 @@ export function ChatWorkspace({
                 })}
               </div>
             )}
+            </div>
           </div>
-        )}
+        </div>
 
-        {/* Modern Floating Pill Switcher [ Chat | Story ] */}
+        {/* Modern Floating Pill Switcher [ Chat | Story ] with sliding thumb */}
         <div
           role="tablist"
           aria-label="Navigasi sidebar"
-          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 p-1.5 rounded-full bg-white/88 backdrop-blur-xl border border-white shadow-[0_14px_34px_-10px_rgba(0,48,34,0.45)]"
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 grid grid-cols-2 items-center p-1.5 rounded-full bg-white/90 backdrop-blur-xl border border-white shadow-[0_14px_34px_-10px_rgba(0,48,34,0.45)] min-w-[208px]"
         >
+          <span
+            aria-hidden="true"
+            className={`xz-btn-primary absolute top-1.5 bottom-1.5 left-1.5 w-[calc(50%-6px)] rounded-full shadow-md pointer-events-none ${
+              isSwiping ? '' : 'transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            }`}
+            style={{
+              transform: `translate3d(${sidebarThumbProgress * 100}%, 0, 0)`,
+            }}
+          />
           <button
             type="button"
             role="tab"
             aria-selected={sidebarTab === 'chat'}
             onClick={() => setSidebarTab('chat')}
-            className={`px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
-              sidebarTab === 'chat'
-                ? 'xz-btn-primary shadow-md'
-                : 'text-[var(--ink-soft)] hover:bg-black/5'
+            className={`relative z-10 px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              sidebarThumbProgress < 0.5
+                ? 'text-white'
+                : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
             }`}
           >
             <MessageCircle className="w-4 h-4" />
@@ -2465,10 +2647,10 @@ export function ChatWorkspace({
             role="tab"
             aria-selected={sidebarTab === 'story'}
             onClick={() => setSidebarTab('story')}
-            className={`relative px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
-              sidebarTab === 'story'
-                ? 'xz-btn-primary shadow-md'
-                : 'text-[var(--ink-soft)] hover:bg-black/5'
+            className={`relative z-10 px-4 py-2 rounded-full text-[13px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              sidebarThumbProgress >= 0.5
+                ? 'text-white'
+                : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
             }`}
           >
             <CircleDashed className="w-4 h-4" />
@@ -2481,29 +2663,33 @@ export function ChatWorkspace({
           </button>
         </div>
 
-        {/* Floating Quick Actions */}
-        {sidebarTab === 'chat' && (
-          <>
-            <button
-              type="button"
-              onClick={() => openChat(BOT_ID)}
-              aria-label="Buka XZURE AI"
-              title="Chat dengan XZURE AI"
-              className="xz-ai-av absolute right-4 bottom-[82px] md:bottom-[72px] w-11 h-11 rounded-full flex items-center justify-center cursor-pointer active:scale-95 transition z-10"
-            >
-              <AiSparkIcon className="w-5 h-5" />
-            </button>
+        {/* Floating Quick Actions (smoothly fade out when swiping to Story) */}
+        <button
+          type="button"
+          onClick={() => openChat(BOT_ID)}
+          aria-label="Buka XZURE AI"
+          title="Chat dengan XZURE AI"
+          className={`xz-ai-av absolute right-4 bottom-[82px] md:bottom-[72px] w-11 h-11 rounded-full flex items-center justify-center cursor-pointer active:scale-95 transition-all duration-200 z-10 ${
+            sidebarTab === 'chat'
+              ? 'opacity-100 scale-100 pointer-events-auto'
+              : 'opacity-0 scale-75 pointer-events-none'
+          }`}
+        >
+          <AiSparkIcon className="w-5 h-5" />
+        </button>
 
-            <button
-              type="button"
-              onClick={() => setAddContactOpen(true)}
-              aria-label="Cari ID baru"
-              className="xz-btn-primary md:hidden absolute right-4 bottom-4 w-13 h-13 rounded-full flex items-center justify-center cursor-pointer z-10 shadow-lg"
-            >
-              <Plus className="w-6 h-6" />
-            </button>
-          </>
-        )}
+        <button
+          type="button"
+          onClick={() => setAddContactOpen(true)}
+          aria-label="Cari ID baru"
+          className={`xz-btn-primary md:hidden absolute right-4 bottom-4 w-13 h-13 rounded-full flex items-center justify-center cursor-pointer z-10 shadow-lg transition-all duration-200 ${
+            sidebarTab === 'chat'
+              ? 'opacity-100 scale-100 pointer-events-auto'
+              : 'opacity-0 scale-75 pointer-events-none'
+          }`}
+        >
+          <Plus className="w-6 h-6" />
+        </button>
       </aside>
 
       {/* Main Chat Pane */}
@@ -3864,6 +4050,7 @@ export function ChatWorkspace({
         currentUserId={user.id}
         currentUserName={user.name}
         currentUserFrame={resolveEffectiveAvatarFrame(user.role, user.avatarFrame)}
+        iceServers={config.iceServers}
         incomingSignal={callSignalQueue[0] || null}
         onSignalConsumed={() => setCallSignalQueue((q) => q.slice(1))}
         lang={lang}

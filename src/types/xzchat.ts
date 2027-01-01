@@ -257,12 +257,21 @@ export interface StickerLibraryItem {
   demoPreset?: 'chime' | 'bell' | 'spark';
 }
 
+export interface MaintenanceInfo {
+  enabled: boolean;
+  message: string;
+  updatedAt: number | null;
+  whatsappChannelUrl: string;
+}
+
 export interface ClientConfig {
   googleClientId: string;
   turnstileSiteKey: string;
   whatsappChannelUrl: string;
   aiModels: AiModelOption[];
   portalConfigured?: boolean;
+  maintenance?: MaintenanceInfo;
+  iceServers?: RTCIceServer[];
   teamClaimAvailable: {
     owner: boolean;
     kanan: boolean;
