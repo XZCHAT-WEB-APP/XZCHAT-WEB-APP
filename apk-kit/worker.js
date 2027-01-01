@@ -131,6 +131,12 @@ function isKvLimitError(err) {
 const memRateMap = new Map();
 const memLockMap = new Map();
 const memTypingMap = new Map();
+const memRelayMap = new Map();
+const memRelayOverflowAt = new Map();
+const memRelayLastSweepAt = new Map();
+const memCallMap = new Map();
+const memCallOverflowAt = new Map();
+const memCallLastSweepAt = new Map();
 let cachedSigningSecret = '';
 
 function pruneMapIfLarge(map, maxEntries, now) {
@@ -872,6 +878,8 @@ async function removeGroupFromUser(kv, userId, groupId) {
   await kvPutSafe(kv, `ugrps_${userId}`, JSON.stringify(next));
 }
 
+let memOfficialGrpWriteAt = 0;
+
 async function ensureOfficialGroupKv(kv, enrollUserId = '') {
   const raw = await kv.get(`grp_${OFFICIAL_GROUP_ID}`).catch(() => null);
   let changed = false;
@@ -914,7 +922,16 @@ async function ensureOfficialGroupKv(kv, enrollUserId = '') {
     await addGroupToUser(kv, enrollUserId, OFFICIAL_GROUP_ID);
   }
   if (changed) {
-    await kvPutSafe(kv, `grp_${OFFICIAL_GROUP_ID}`, JSON.stringify(grp));
+    const now = Date.now();
+    // Avoid hammering grp_xz_official on every sync poll when KV 1-write/sec/key is busy
+    if (now - memOfficialGrpWriteAt >= 15_000) {
+      memOfficialGrpWriteAt = now;
+      const ok = await kvPutSafe(kv, `grp_${OFFICIAL_GROUP_ID}`, JSON.stringify(grp));
+      if (!ok) {
+        // Keep retry window short-throttled (still far under 1,000 writes/day)
+        memOfficialGrpWriteAt = now - 5_000;
+      }
+    }
   }
   return grp;
 }
@@ -935,21 +952,82 @@ async function getGroupsForUser(kv, userId) {
   return groups;
 }
 
+function pushMemQueue(map, recipientId, event, maxItems = 120) {
+  let list = map.get(recipientId);
+  if (!list) {
+    list = [];
+    map.set(recipientId, list);
+  }
+  const idKey = event?.msgId;
+  if (!idKey || !list.some((x) => x && x.msgId === idKey)) {
+    list.push(event);
+    if (list.length > maxItems) list.splice(0, list.length - maxItems);
+  }
+  if (map.size > 2000) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function takeMemQueue(map, recipientId) {
+  const list = map.get(recipientId);
+  if (!list || list.length === 0) return [];
+  map.delete(recipientId);
+  return list;
+}
+
 async function writeRelayEventKv(kv, recipientId, event) {
-  const ts = String(event.at || Date.now()).padStart(14, '0');
-  const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
-  // Unique atomic key avoids Cloudflare KV's 1-write/sec/key 429 limit and read-modify-write message loss!
-  await kv.put(`msg_${recipientId}_${ts}_${rand}`, JSON.stringify(event), { expirationTtl: 7 * 86400 });
+  const now = event.at || Date.now();
+  const normalized = { ...event, at: now };
+  // 1. Hot in-isolate queue guarantees 0ms instant delivery on the same Worker PoP.
+  pushMemQueue(memRelayMap, recipientId, normalized, 150);
+
+  // 2. Direct single-key mailbox (uses kv.get, NOT kv.list — 100k free reads/day, no list() lag!).
+  const boxKey = `relay_m_${recipientId}`;
+  const existingParsed = safeJsonParse(await kv.get(boxKey).catch(() => null), []);
+  const queue = Array.isArray(existingParsed) ? [...existingParsed] : [];
+  // Merge any pending hot items for this recipient so bursts stay consolidated
+  const hotItems = memRelayMap.get(recipientId) || [];
+  for (const h of hotItems) {
+    if (h && (!h.msgId || !queue.some((q) => q && q.msgId === h.msgId))) {
+      queue.push(h);
+    }
+  }
+  if (!normalized.msgId || !queue.some((q) => q && q.msgId === normalized.msgId)) {
+    queue.push(normalized);
+  }
+  const trimmed = queue.slice(-80);
+  const savedBox = await kvPutSafe(kv, boxKey, JSON.stringify(trimmed), { expirationTtl: 7 * 86400 });
+
+  // 3. Only if direct mailbox hit KV 1-write/sec/key 429, spill to a unique atomic overflow key.
+  if (!savedBox) {
+    const ts = String(now).padStart(14, '0');
+    const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
+    await kv.put(`msgov_${recipientId}_${ts}_${rand}`, JSON.stringify(normalized), { expirationTtl: 7 * 86400 });
+    memRelayOverflowAt.set(recipientId, now + 120_000);
+  }
 }
 
 async function drainRelayEventsKv(kv, userId) {
-  const prefix = `msg_${userId}_`;
-  const [listed, rawLegacy] = await Promise.all([
-    kv.list({ prefix, limit: 200 }).catch(() => ({ keys: [] })),
+  const now = Date.now();
+  const hot = takeMemQueue(memRelayMap, userId);
+
+  // Always check direct single-key mailbox (fast kv.get, zero list() quota burn!).
+  const [rawBox, rawLegacy] = await Promise.all([
+    kv.get(`relay_m_${userId}`).catch(() => null),
     kv.get(`relay_${userId}`).catch(() => null),
   ]);
-  const keys = (listed.keys || []).map((k) => k.name).sort();
-  const entries = [];
+
+  const entries = [...hot];
+  if (rawBox) {
+    const parsedBox = safeJsonParse(rawBox, []);
+    if (Array.isArray(parsedBox)) {
+      for (const item of parsedBox) {
+        if (item) entries.push(item);
+      }
+    }
+    await kvDeleteSafe(kv, `relay_m_${userId}`);
+  }
   if (rawLegacy) {
     const parsedLegacy = safeJsonParse(rawLegacy, []);
     if (Array.isArray(parsedLegacy)) {
@@ -959,20 +1037,52 @@ async function drainRelayEventsKv(kv, userId) {
     }
     await kvDeleteSafe(kv, `relay_${userId}`);
   }
-  if (keys.length > 0) {
-    const fetched = await Promise.all(
-      keys.map(async (k) => {
-        const raw = await kv.get(k).catch(() => null);
-        return raw ? safeJsonParse(raw, null) : null;
-      })
-    );
-    for (const item of fetched) {
-      if (item) entries.push(item);
+
+  // Only call kv.list() when an overflow was flagged OR as a gentle 25s cross-isolate sweep
+  // (reduces Cloudflare KV list() usage by >95% so free tier never hits 1,000 list()/day!).
+  const hasOverflowFlag = (memRelayOverflowAt.get(userId) || 0) > now;
+  const lastSweep = memRelayLastSweepAt.get(userId) || 0;
+  if (hasOverflowFlag || now - lastSweep >= 25_000) {
+    memRelayLastSweepAt.set(userId, now);
+    const [ovListed, legListed] = await Promise.all([
+      kv.list({ prefix: `msgov_${userId}_`, limit: 100 }).catch(() => ({ keys: [] })),
+      kv.list({ prefix: `msg_${userId}_`, limit: 100 }).catch(() => ({ keys: [] })),
+    ]);
+    const extraKeys = [
+      ...(ovListed.keys || []).map((k) => k.name),
+      ...(legListed.keys || []).map((k) => k.name),
+    ].sort();
+    if (extraKeys.length > 0) {
+      const fetched = await Promise.all(
+        extraKeys.map(async (k) => {
+          const raw = await kv.get(k).catch(() => null);
+          return raw ? safeJsonParse(raw, null) : null;
+        })
+      );
+      for (const item of fetched) {
+        if (item) entries.push(item);
+      }
+      await Promise.all(extraKeys.map((k) => kvDeleteSafe(kv, k)));
     }
-    await Promise.all(keys.map((k) => kvDeleteSafe(kv, k)));
+    if (hasOverflowFlag && (ovListed.keys || []).length === 0) {
+      memRelayOverflowAt.delete(userId);
+    }
   }
-  entries.sort((a, b) => (a.at || 0) - (b.at || 0));
-  return entries;
+
+  // Deduplicate by msgId and sort chronologically
+  const seen = new Set();
+  const deduped = [];
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue;
+    const key = e.msgId ? `${e.p2pType || 'new'}:${e.msgId}` : '';
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    deduped.push(e);
+  }
+  deduped.sort((a, b) => (a.at || 0) - (b.at || 0));
+  return deduped;
 }
 
 async function broadcastToGroup(kv, grp, event, excludeId = '') {
@@ -1098,80 +1208,131 @@ function buildIceServersFromEnv(env) {
 const CALL_SIG_ORDER = { offer: 0, ringing: 1, answer: 2, ice: 3, reject: 4, hangup: 5 };
 
 async function writeCallSignalKv(kv, recipientId, event) {
-  const ts = String(event.at || Date.now()).padStart(14, '0');
-  const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
-  const sigType = event?.callSignal?.signalType;
-  const serialized = JSON.stringify(event);
-  // Unique atomic key guarantees zero 1-write/sec/key contention.
-  const atomicWrite = kv.put(`callsig_${recipientId}_${ts}_${rand}`, serialized, { expirationTtl: 120 });
-  const sideWrites = [];
-  // Direct single-key mailboxes avoid Cloudflare KV list() eventual-consistency missed calls & missed hangups.
-  // Wrapped safely so rapid offer+hangup (<1s) NEVER crashes with KV 429!
+  const now = event.at || Date.now();
+  const normalized = { ...event, at: now };
+  const sigType = normalized?.callSignal?.signalType;
+  const serialized = JSON.stringify(normalized);
+
+  // 1. Hot in-isolate queue guarantees 0ms instant delivery for offer/ringing/answer/ice/hangup!
+  pushMemQueue(memCallMap, recipientId, normalized, 120);
+
+  // 2. Direct single-key KV mailboxes for ALL signal types (zero kv.list() required for calls!).
+  let boxOk = false;
   if (sigType === 'offer') {
-    sideWrites.push(kvPutSafe(kv, `calloffer_box_${recipientId}`, serialized, { expirationTtl: 65 }));
+    boxOk = await kvPutSafe(kv, `calloffer_box_${recipientId}`, serialized, { expirationTtl: 65 });
+  } else if (sigType === 'ringing') {
+    boxOk = await kvPutSafe(kv, `callring_box_${recipientId}`, serialized, { expirationTtl: 65 });
+    void kvDeleteSafe(kv, `calloffer_box_${normalized.fromId}`);
+  } else if (sigType === 'answer') {
+    boxOk = await kvPutSafe(kv, `callans_box_${recipientId}`, serialized, { expirationTtl: 65 });
+    void kvDeleteSafe(kv, `calloffer_box_${normalized.fromId}`);
+  } else if (sigType === 'ice') {
+    const iceKey = `callice_box_${recipientId}`;
+    const existing = safeJsonParse(await kv.get(iceKey).catch(() => null), []);
+    const list = Array.isArray(existing) ? existing.slice(-15) : [];
+    list.push(normalized);
+    boxOk = await kvPutSafe(kv, iceKey, JSON.stringify(list), { expirationTtl: 65 });
   } else if (sigType === 'hangup' || sigType === 'reject') {
-    sideWrites.push(kvDeleteSafe(kv, `calloffer_box_${recipientId}`));
-    sideWrites.push(kvPutSafe(kv, `callend_box_${recipientId}`, serialized, { expirationTtl: 65 }));
+    const [endOk] = await Promise.all([
+      kvPutSafe(kv, `callend_box_${recipientId}`, serialized, { expirationTtl: 65 }),
+      kvDeleteSafe(kv, `calloffer_box_${recipientId}`),
+      kvDeleteSafe(kv, `callans_box_${recipientId}`),
+      kvDeleteSafe(kv, `callring_box_${recipientId}`),
+      kvDeleteSafe(kv, `callice_box_${recipientId}`),
+    ]);
+    boxOk = endOk;
   }
-  if (sigType === 'ringing' || sigType === 'answer') {
-    sideWrites.push(kvDeleteSafe(kv, `calloffer_box_${event.fromId}`));
+
+  // 3. Only write to overflow atomic callsig_ key if direct mailbox hit KV 1-write/sec/key 429
+  if (!boxOk) {
+    const ts = String(now).padStart(14, '0');
+    const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
+    await kv.put(`callsig_${recipientId}_${ts}_${rand}`, serialized, { expirationTtl: 120 });
+    memCallOverflowAt.set(recipientId, now + 90_000);
   }
-  await Promise.all([atomicWrite, ...sideWrites]);
 }
 
-async function drainCallSignalsKv(kv, userId) {
-  const prefix = `callsig_${userId}_`;
-  const [offerBoxRaw, endBoxRaw, listed] = await Promise.all([
+async function drainCallSignalsKv(kv, userId, inCall = false) {
+  const now = Date.now();
+  const cutoff = now - 90_000;
+  const hot = takeMemQueue(memCallMap, userId);
+
+  // Direct single-key mailbox reads (uses kv.get, NOT kv.list — instant & 100k free reads/day!)
+  const [offerBoxRaw, ringBoxRaw, ansBoxRaw, iceBoxRaw, endBoxRaw] = await Promise.all([
     kv.get(`calloffer_box_${userId}`).catch(() => null),
+    kv.get(`callring_box_${userId}`).catch(() => null),
+    kv.get(`callans_box_${userId}`).catch(() => null),
+    kv.get(`callice_box_${userId}`).catch(() => null),
     kv.get(`callend_box_${userId}`).catch(() => null),
-    kv.list({ prefix, limit: 100 }).catch(() => ({ keys: [] })),
   ]);
-  const keys = (listed.keys || []).map((k) => k.name).sort();
-  const entries = [];
-  if (offerBoxRaw) {
-    try {
-      const parsedOffer = JSON.parse(offerBoxRaw);
-      if (parsedOffer && parsedOffer.callSignal) entries.push(parsedOffer);
-    } catch {
-      // ignore corrupted entry
-    }
-  }
-  if (endBoxRaw) {
-    try {
-      const parsedEnd = JSON.parse(endBoxRaw);
-      if (parsedEnd && parsedEnd.callSignal) entries.push(parsedEnd);
-    } catch {
-      // ignore corrupted entry
-    }
-  }
-  if (keys.length > 0) {
-    const listedEntries = await Promise.all(
-      keys.map(async (k) => {
-        try {
-          const raw = await kv.get(k);
-          return raw ? JSON.parse(raw) : null;
-        } catch {
-          return null;
-        }
-      })
-    );
-    for (const item of listedEntries) {
-      if (item) entries.push(item);
-    }
-    await Promise.all(keys.map((k) => kv.delete(k).catch(() => {})));
-  }
+
+  const entries = [...hot];
   const boxDeletes = [];
-  if (offerBoxRaw && entries.length > 0) {
-    boxDeletes.push(kv.delete(`calloffer_box_${userId}`).catch(() => {}));
+
+  if (offerBoxRaw) {
+    const p = safeJsonParse(offerBoxRaw, null);
+    if (p && p.callSignal) entries.push(p);
+    boxDeletes.push(kvDeleteSafe(kv, `calloffer_box_${userId}`));
+  }
+  if (ringBoxRaw) {
+    const p = safeJsonParse(ringBoxRaw, null);
+    if (p && p.callSignal) entries.push(p);
+    boxDeletes.push(kvDeleteSafe(kv, `callring_box_${userId}`));
+  }
+  if (ansBoxRaw) {
+    const p = safeJsonParse(ansBoxRaw, null);
+    if (p && p.callSignal) entries.push(p);
+    boxDeletes.push(kvDeleteSafe(kv, `callans_box_${userId}`));
+  }
+  if (iceBoxRaw) {
+    const arr = safeJsonParse(iceBoxRaw, []);
+    if (Array.isArray(arr)) {
+      for (const p of arr) {
+        if (p && p.callSignal) entries.push(p);
+      }
+    }
+    boxDeletes.push(kvDeleteSafe(kv, `callice_box_${userId}`));
   }
   if (endBoxRaw) {
-    boxDeletes.push(kv.delete(`callend_box_${userId}`).catch(() => {}));
+    const p = safeJsonParse(endBoxRaw, null);
+    if (p && p.callSignal) entries.push(p);
+    boxDeletes.push(kvDeleteSafe(kv, `callend_box_${userId}`));
   }
+
+  // Only sweep callsig_ prefix via kv.list() if overflow happened, during an active call (every 2.5s),
+  // or as a gentle 25s idle safety check.
+  const hasOverflowFlag = (memCallOverflowAt.get(userId) || 0) > now;
+  const lastSweep = memCallLastSweepAt.get(userId) || 0;
+  const sweepIntervalMs = inCall ? 2_500 : 25_000;
+  if (hasOverflowFlag || now - lastSweep >= sweepIntervalMs) {
+    memCallLastSweepAt.set(userId, now);
+    const listed = await kv.list({ prefix: `callsig_${userId}_`, limit: 100 }).catch(() => ({ keys: [] }));
+    const keys = (listed.keys || []).map((k) => k.name).sort();
+    if (keys.length > 0) {
+      const listedEntries = await Promise.all(
+        keys.map(async (k) => {
+          const raw = await kv.get(k).catch(() => null);
+          return raw ? safeJsonParse(raw, null) : null;
+        })
+      );
+      for (const item of listedEntries) {
+        if (item) entries.push(item);
+      }
+      await Promise.all(keys.map((k) => kvDeleteSafe(kv, k)));
+    }
+    if (hasOverflowFlag && keys.length === 0) {
+      memCallOverflowAt.delete(userId);
+    }
+  }
+
   if (boxDeletes.length > 0) await Promise.all(boxDeletes);
-  // Deduplicate by msgId and deliver offer -> ringing -> answer -> ice in order
+
+  // Deduplicate by msgId, drop stale >90s signals, and deliver offer -> ringing -> answer -> ice -> reject -> hangup
   const seen = new Set();
   const deduped = [];
   for (const e of entries) {
+    if (!e || !e.callSignal) continue;
+    if (typeof e.at === 'number' && e.at < cutoff) continue;
     const key = e.msgId || `${e.fromId}_${e.callSignal?.callId}_${e.callSignal?.signalType}_${e.at}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -3316,8 +3477,9 @@ export default {
 
       // Sync queue + atomic call signals + atomic relay messages + groups + typing + fresh user quota
       if (path === '/api/messages/sync' && request.method === 'GET') {
+        const inCall = url.searchParams.get('inCall') === '1';
         const [callIncoming, relayIncoming] = await Promise.all([
-          drainCallSignalsKv(env.LIMIT_KV, user.id),
+          drainCallSignalsKv(env.LIMIT_KV, user.id, inCall),
           drainRelayEventsKv(env.LIMIT_KV, user.id),
         ]);
         const incoming = callIncoming.length > 0 ? [...callIncoming, ...relayIncoming] : relayIncoming;

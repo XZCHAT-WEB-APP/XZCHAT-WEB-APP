@@ -675,26 +675,31 @@ export function ChatWorkspace({
               }
             } else if (!currCall || currCall.callId === sig.callId) {
               const savedCaller = contactsRef.current.find((c) => c.contactId === ev.fromId);
-              if (!currCall) sendRingingAck();
-              setActiveCall((curr) => {
-                if (curr && curr.callId !== sig.callId) return curr;
-                return curr ?? {
-                  callId: sig.callId,
-                  peerId: ev.fromId,
-                  peerName:
-                    TEAM_META[ev.fromId]?.name ||
-                    savedCaller?.alias ||
-                    `ID ${ev.fromId}`,
-                  peerAvatarFrame:
-                    savedCaller?.avatarFrame ||
-                    (TEAM_META[ev.fromId]
-                      ? resolveEffectiveAvatarFrame(TEAM_META[ev.fromId].role)
-                      : undefined),
-                  kind: sig.kind,
-                  direction: 'incoming',
-                  remoteOfferSdp: sig.sdp,
-                };
-              });
+              if (currCall && currCall.callId === sig.callId) {
+                // Forward retry offer to CallOverlay so receiver re-sends answer if still connecting!
+                setCallSignalQueue((q) => [...q, { fromId: ev.fromId, signal: sig }]);
+              } else {
+                sendRingingAck();
+                setActiveCall((curr) => {
+                  if (curr && curr.callId !== sig.callId) return curr;
+                  return curr ?? {
+                    callId: sig.callId,
+                    peerId: ev.fromId,
+                    peerName:
+                      TEAM_META[ev.fromId]?.name ||
+                      savedCaller?.alias ||
+                      `ID ${ev.fromId}`,
+                    peerAvatarFrame:
+                      savedCaller?.avatarFrame ||
+                      (TEAM_META[ev.fromId]
+                        ? resolveEffectiveAvatarFrame(TEAM_META[ev.fromId].role)
+                        : undefined),
+                    kind: sig.kind,
+                    direction: 'incoming',
+                    remoteOfferSdp: sig.sdp,
+                  };
+                });
+              }
             }
           } else {
             setCallSignalQueue((q) => [...q, { fromId: ev.fromId, signal: sig }]);
@@ -899,7 +904,7 @@ export function ChatWorkspace({
       if (!active) return;
       if (pollTimer !== null) window.clearTimeout(pollTimer);
       // Keep polling even in background tabs so incoming calls arrive immediately without delay!
-      const delay = activeCallRef.current ? 500 : document.hidden ? 2000 : 1100;
+      const delay = activeCallRef.current ? 750 : document.hidden ? 2500 : 1600;
       pollTimer = window.setTimeout(() => {
         void syncNow();
       }, delay);
@@ -910,13 +915,14 @@ export function ChatWorkspace({
       inFlight = true;
       try {
         const peerParam = encodeURIComponent(currentPeerRef.current || '');
+        const inCallParam = activeCallRef.current ? '1' : '0';
         const res = await apiFetch<{
           incoming: RelayEvent[];
           typingPeers?: string[];
           groupTyping?: Record<string, string[]>;
           groups?: GroupInfo[];
           user?: UserProfile;
-        }>(`/api/messages/sync?activeChatWith=${peerParam}`);
+        }>(`/api/messages/sync?activeChatWith=${peerParam}&inCall=${inCallParam}`);
         if (!active) return;
         if (res.user) onUserUpdate(res.user);
         if (Array.isArray(res.groups)) setGroups(res.groups);
@@ -1540,14 +1546,28 @@ export function ChatWorkspace({
             poll: msg.poll ? { opts: msg.poll.opts, multi: msg.poll.multi } : undefined,
           };
 
-      const sendRes = await apiFetch<{
-        ok?: boolean;
-        recipientBanned?: boolean;
-        deliveryStatus?: string;
-      }>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify(bodyPayload),
-      });
+      let sendRes: { ok?: boolean; recipientBanned?: boolean; deliveryStatus?: string } | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          sendRes = await apiFetch<{
+            ok?: boolean;
+            recipientBanned?: boolean;
+            deliveryStatus?: string;
+          }>(endpoint, {
+            method: 'POST',
+            body: JSON.stringify(bodyPayload),
+          });
+          break;
+        } catch (sendErr) {
+          const isFatal =
+            sendErr instanceof ApiError &&
+            sendErr.status >= 400 &&
+            sendErr.status < 500 &&
+            sendErr.status !== 429;
+          if (isFatal || attempt === 1) throw sendErr;
+          await new Promise((r) => window.setTimeout(r, 700));
+        }
+      }
       const isSingleTick = Boolean(sendRes?.recipientBanned || sendRes?.deliveryStatus === 'single');
       setThreads((prev) => {
         const updated = (prev[peerId] || []).map((m) =>

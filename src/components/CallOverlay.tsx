@@ -244,7 +244,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const localDescriptionSentRef = useRef<Set<string>>(new Set());
   const queuedOutgoingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const latestOfferSdpRef = useRef<string | undefined>(undefined);
+  const lastSentAnswerRef = useRef<{ targetId: string; sdp: string } | null>(null);
   const offerRetryTimerRef = useRef<number | null>(null);
+  const answerRetryTimerRef = useRef<number | null>(null);
   const iceRestartAttemptedRef = useRef<Set<string>>(new Set());
   const disconnectTimersRef = useRef<Map<string, number>>(new Map());
   const sessionTokenRef = useRef(0);
@@ -313,6 +315,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       window.clearTimeout(offerRetryTimerRef.current);
       offerRetryTimerRef.current = null;
     }
+    if (answerRetryTimerRef.current !== null) {
+      window.clearTimeout(answerRetryTimerRef.current);
+      answerRetryTimerRef.current = null;
+    }
     disconnectTimersRef.current.forEach((t) => window.clearTimeout(t));
     disconnectTimersRef.current.clear();
     pcsRef.current.forEach((pc) => {
@@ -342,6 +348,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     localDescriptionSentRef.current.clear();
     queuedOutgoingIceRef.current.clear();
     latestOfferSdpRef.current = undefined;
+    lastSentAnswerRef.current = null;
     iceRestartAttemptedRef.current.clear();
     setRemoteStreams({});
     setLocalReady(false);
@@ -571,16 +578,25 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       }
       remoteStreamsRef.current.set(remotePeerId, merged);
       setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: merged! }));
-      setStatus('connected');
-      setSlowNotice('');
+      // Do NOT mark 'connected' here — ontrack fires during setRemoteDescription(offer)
+      // BEFORE ICE actually connects, which falsely showed 1 side connected while the other wasn't!
     };
 
     const handleHealthy = () => {
       if (sessionTokenRef.current !== myToken) return;
       clearDisconnectTimer(remotePeerId);
+      if (offerRetryTimerRef.current !== null) {
+        window.clearTimeout(offerRetryTimerRef.current);
+        offerRetryTimerRef.current = null;
+      }
+      if (answerRetryTimerRef.current !== null) {
+        window.clearTimeout(answerRetryTimerRef.current);
+        answerRetryTimerRef.current = null;
+      }
       setStatus('connected');
       setSlowNotice('');
       iceRestartAttemptedRef.current.delete(remotePeerId);
+      unlockRemoteAudio();
     };
 
     const handleDropOrFail = (immediateFail: boolean) => {
@@ -624,7 +640,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         runFail();
       } else {
         clearDisconnectTimer(remotePeerId);
-        const timer = window.setTimeout(runFail, 4500);
+        const timer = window.setTimeout(runFail, 7500);
         disconnectTimersRef.current.set(remotePeerId, timer);
       }
     };
@@ -750,21 +766,26 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           lastSendErr = err instanceof Error ? err.message : '';
         }
       }
-      // Retry offer once after 3.2s if receiver hasn't acknowledged ringing yet (self-heals dropped poll)
+      // Retry offer up to 2 times while still waiting for ringing ACK (self-heals dropped poll)
       if (sentOffers.length > 0 && !cancelled && sessionTokenRef.current === myToken) {
-        offerRetryTimerRef.current = window.setTimeout(() => {
-          if (sessionTokenRef.current !== myToken || statusRef.current !== 'calling') return;
-          for (const item of sentOffers) {
-            void onSendSignalRef.current({
-              targetId: item.tid,
-              ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
-              callId: call.callId,
-              kind: call.kind,
-              signalType: 'offer',
-              sdp: item.sdp,
-            }).catch(() => {});
-          }
-        }, 3200);
+        const scheduleOfferRetry = (attempt: number) => {
+          if (attempt > 2) return;
+          offerRetryTimerRef.current = window.setTimeout(() => {
+            if (sessionTokenRef.current !== myToken || statusRef.current !== 'calling') return;
+            for (const item of sentOffers) {
+              void onSendSignalRef.current({
+                targetId: item.tid,
+                ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+                callId: call.callId,
+                kind: call.kind,
+                signalType: 'offer',
+                sdp: item.sdp,
+              }).catch(() => {});
+            }
+            scheduleOfferRetry(attempt + 1);
+          }, 2800);
+        };
+        scheduleOfferRetry(1);
       }
       if (sentCount === 0 && !cancelled && sessionTokenRef.current === myToken) {
         cleanupAll();
@@ -931,6 +952,29 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               latestOfferSdpRef.current = signal.sdp;
               return;
             }
+            // If we already answered this caller and got a retry offer, avoid corrupting WebRTC state.
+            const cachedAns = lastSentAnswerRef.current;
+            if (
+              activeCall.direction === 'incoming' &&
+              cachedAns &&
+              cachedAns.targetId === fromId
+            ) {
+              if (statusRef.current === 'connecting') {
+                void onSendSignalRef.current({
+                  targetId: fromId,
+                  ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
+                  callId: activeCall.callId,
+                  kind: activeCall.kind,
+                  signalType: 'answer',
+                  sdp: cachedAns.sdp,
+                }).catch(() => {});
+                return;
+              }
+              if (statusRef.current === 'connected' && signal.sdp === latestOfferSdpRef.current) {
+                return;
+              }
+            }
+            latestOfferSdpRef.current = signal.sdp;
             // Handle mid-call renegotiation / ICE restart or group mesh join
             let pc = pcsRef.current.get(fromId);
             if (!pc || pc.signalingState === 'closed') {
@@ -942,13 +986,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             await flushBufferedIce(fromId, pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
+            await waitForIceGatheringComplete(pc, 1200);
+            if (sessionTokenRef.current !== myToken) return;
+            const finalAns = pc.localDescription?.sdp || answer.sdp || '';
+            lastSentAnswerRef.current = { targetId: fromId, sdp: finalAns };
             await onSendSignalRef.current({
               targetId: fromId,
               ...(activeCall.isGroup && activeCall.groupId ? { groupId: activeCall.groupId } : {}),
               callId: activeCall.callId,
               kind: activeCall.kind,
               signalType: 'answer',
-              sdp: answer.sdp,
+              sdp: finalAns,
             });
             return;
           }
@@ -957,8 +1005,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           if (signal.signalType === 'answer' && pc && signal.sdp) {
             if (pc.signalingState === 'have-local-offer') {
               await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
-              setStatus('connecting');
+              if (statusRef.current !== 'connected') setStatus('connecting');
               await flushBufferedIce(fromId, pc);
+              if (
+                pc.iceConnectionState === 'connected' ||
+                pc.iceConnectionState === 'completed' ||
+                pc.connectionState === 'connected'
+              ) {
+                setStatus('connected');
+                setSlowNotice('');
+                unlockRemoteAudio();
+              }
             }
           } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
             const init: RTCIceCandidateInit = {
@@ -1019,6 +1076,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         return;
       }
       const finalAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
+      lastSentAnswerRef.current = { targetId: remoteTarget, sdp: finalAnswerSdp };
       await onSendSignalRef.current({
         targetId: remoteTarget,
         ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
@@ -1028,6 +1086,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         sdp: finalAnswerSdp,
       });
       localDescriptionSentRef.current.add(remoteTarget);
+      await flushBufferedIce(remoteTarget, pc);
       const queued = queuedOutgoingIceRef.current.get(remoteTarget) || [];
       queuedOutgoingIceRef.current.delete(remoteTarget);
       for (const cand of queued.slice(-8)) {
@@ -1045,6 +1104,26 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           },
         }).catch(() => {});
       }
+      // Retry answer up to 3 times while still in 'connecting' so caller never misses it!
+      if (answerRetryTimerRef.current !== null) {
+        window.clearTimeout(answerRetryTimerRef.current);
+      }
+      const scheduleAnswerRetry = (attempt: number) => {
+        if (attempt > 3) return;
+        answerRetryTimerRef.current = window.setTimeout(() => {
+          if (sessionTokenRef.current !== myToken || statusRef.current !== 'connecting') return;
+          void onSendSignalRef.current({
+            targetId: remoteTarget,
+            ...(call.isGroup && call.groupId ? { groupId: call.groupId } : {}),
+            callId: call.callId,
+            kind: call.kind,
+            signalType: 'answer',
+            sdp: finalAnswerSdp,
+          }).catch(() => {});
+          scheduleAnswerRetry(attempt + 1);
+        }, 2400);
+      };
+      scheduleAnswerRetry(1);
       unlockRemoteAudio();
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : '';
