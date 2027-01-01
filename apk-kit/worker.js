@@ -105,6 +105,83 @@ const AVATAR_FRAME_RULES = {
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const isHiddenTeamId = (id) => id === '1' || id === '2' || id === '3';
+
+function safeJsonParse(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed === null || parsed === undefined ? fallback : parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function isKvLimitError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('too many requests') ||
+    msg.includes('too many writes') ||
+    msg.includes('limit exceeded') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit')
+  );
+}
+
+const memRateMap = new Map();
+const memLockMap = new Map();
+const memTypingMap = new Map();
+let cachedSigningSecret = '';
+
+function pruneMapIfLarge(map, maxEntries, now) {
+  if (map.size <= maxEntries) return;
+  for (const [k, v] of map) {
+    if (typeof v === 'object' && v && v.exp <= now) {
+      map.delete(k);
+    } else if (typeof v === 'number' && v <= now) {
+      map.delete(k);
+    }
+  }
+  if (map.size > maxEntries) {
+    const excess = map.size - maxEntries;
+    let i = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++i >= excess) break;
+    }
+  }
+}
+
+function checkMemRateLimit(key, maxPerMin) {
+  const now = Date.now();
+  pruneMapIfLarge(memRateMap, 2500, now);
+  const bucket = Math.floor(now / 60000);
+  const mk = `${key}:${bucket}`;
+  const cur = memRateMap.get(mk);
+  const count = cur && cur.exp > now ? cur.count : 0;
+  if (count >= maxPerMin) return false;
+  memRateMap.set(mk, { count: count + 1, exp: (bucket + 2) * 60000 });
+  return true;
+}
+
+async function kvPutSafe(kv, key, value, options) {
+  try {
+    await kv.put(key, value, options);
+    return true;
+  } catch (err) {
+    if (isKvLimitError(err)) return false;
+    return false;
+  }
+}
+
+async function kvDeleteSafe(kv, key) {
+  try {
+    await kv.delete(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
 function isUserBanned(u) {
   if (!u || !u.banUntil) return false;
   if (u.banUntil === -1) return true;
@@ -281,20 +358,39 @@ async function timingSafeEqualSecret(secret, a, b) {
 }
 
 async function isKvAuthLockedOut(kv, scope, ip, ident = '') {
-  const key = `lock_${scope}_${ip}_${ident.toLowerCase()}`;
-  const raw = await kv.get(key);
-  return parseInt(raw || '0', 10) >= 5;
+  const now = Date.now();
+  const key = `lock_${scope}_${ip}_${String(ident || '').toLowerCase()}`;
+  const mem = memLockMap.get(key);
+  if (mem && mem.exp > now && mem.count >= 5) return true;
+  try {
+    const raw = await kv.get(key);
+    return parseInt(raw || '0', 10) >= 5;
+  } catch {
+    return false;
+  }
 }
 
 async function recordKvAuthFailure(kv, scope, ip, ident = '') {
-  const key = `lock_${scope}_${ip}_${ident.toLowerCase()}`;
-  const current = parseInt((await kv.get(key)) || '0', 10);
-  await kv.put(key, String(current + 1), { expirationTtl: 300 });
+  const now = Date.now();
+  pruneMapIfLarge(memLockMap, 2000, now);
+  const key = `lock_${scope}_${ip}_${String(ident || '').toLowerCase()}`;
+  const mem = memLockMap.get(key);
+  const memCount = mem && mem.exp > now ? mem.count : 0;
+  let kvCount = 0;
+  try {
+    kvCount = parseInt((await kv.get(key)) || '0', 10);
+  } catch {
+    kvCount = 0;
+  }
+  const nextCount = Math.max(memCount, kvCount) + 1;
+  memLockMap.set(key, { count: nextCount, exp: now + 300_000 });
+  await kvPutSafe(kv, key, String(nextCount), { expirationTtl: 300 });
 }
 
 async function clearKvAuthFailures(kv, scope, ip, ident = '') {
-  const key = `lock_${scope}_${ip}_${ident.toLowerCase()}`;
-  await kv.delete(key);
+  const key = `lock_${scope}_${ip}_${String(ident || '').toLowerCase()}`;
+  memLockMap.delete(key);
+  await kvDeleteSafe(kv, key);
 }
 
 async function signToken(secret, payload) {
@@ -356,10 +452,22 @@ async function verifyPassword(password, expectedHash, saltHex) {
 async function getSigningSecret(env) {
   const configured = String(env.SESSION_SECRET || env.APP_SECRET || '').trim();
   if (configured.length >= 16) return configured;
-  const existing = await env.LIMIT_KV.get('sys_session_secret');
-  if (existing && existing.length >= 32) return existing;
+  if (cachedSigningSecret && cachedSigningSecret.length >= 32) return cachedSigningSecret;
+  const existing = await env.LIMIT_KV.get('sys_session_secret').catch(() => null);
+  if (existing && existing.length >= 32) {
+    cachedSigningSecret = existing;
+    return existing;
+  }
   const fresh = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-  await env.LIMIT_KV.put('sys_session_secret', fresh);
+  const saved = await kvPutSafe(env.LIMIT_KV, 'sys_session_secret', fresh);
+  if (!saved) {
+    const reread = await env.LIMIT_KV.get('sys_session_secret').catch(() => null);
+    if (reread && reread.length >= 32) {
+      cachedSigningSecret = reread;
+      return reread;
+    }
+  }
+  cachedSigningSecret = fresh;
   return fresh;
 }
 
@@ -689,13 +797,16 @@ async function verifyCaptchaPayload(request, env, secret, body) {
   if (!timingSafeEqualStr(expectedHash, parsed.hash)) {
     return { ok: false, error: 'Kode CAPTCHA tidak sesuai. Silakan coba lagi.' };
   }
-  await env.LIMIT_KV.put(`capused_${parsed.nonce}`, '1', { expirationTtl: 600 });
+  await kvPutSafe(env.LIMIT_KV, `capused_${parsed.nonce}`, '1', { expirationTtl: 600 });
   return { ok: true };
 }
 
 async function getUser(kv, id) {
-  const raw = await kv.get(`usr_${id}`);
-  if (raw) return JSON.parse(raw);
+  const raw = await kv.get(`usr_${id}`).catch(() => null);
+  if (raw) {
+    const parsed = safeJsonParse(raw, null);
+    if (parsed && typeof parsed === 'object' && parsed.id) return parsed;
+  }
   const meta = TEAM_META[id];
   if (meta) {
     const teamUser = {
@@ -708,8 +819,8 @@ async function getUser(kv, id) {
       createdAt: Date.now(),
       lastLoginAt: 0,
     };
-    await kv.put(`usr_${id}`, JSON.stringify(teamUser));
-    await kv.put(`uname_${meta.name.toLowerCase()}`, id);
+    await kvPutSafe(kv, `usr_${id}`, JSON.stringify(teamUser));
+    await kvPutSafe(kv, `uname_${meta.name.toLowerCase()}`, id);
     return teamUser;
   }
   return null;
@@ -742,28 +853,30 @@ async function serializeUser(kv, u) {
 }
 
 async function getUserGroupIds(kv, userId) {
-  return JSON.parse((await kv.get(`ugrps_${userId}`)) || '[]');
+  const raw = await kv.get(`ugrps_${userId}`).catch(() => null);
+  const parsed = safeJsonParse(raw, []);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 async function addGroupToUser(kv, userId, groupId) {
   const ids = await getUserGroupIds(kv, userId);
   if (!ids.includes(groupId)) {
     ids.push(groupId);
-    await kv.put(`ugrps_${userId}`, JSON.stringify(ids));
+    await kvPutSafe(kv, `ugrps_${userId}`, JSON.stringify(ids));
   }
 }
 
 async function removeGroupFromUser(kv, userId, groupId) {
   const ids = await getUserGroupIds(kv, userId);
   const next = ids.filter((id) => id !== groupId);
-  await kv.put(`ugrps_${userId}`, JSON.stringify(next));
+  await kvPutSafe(kv, `ugrps_${userId}`, JSON.stringify(next));
 }
 
 async function ensureOfficialGroupKv(kv, enrollUserId = '') {
-  const raw = await kv.get(`grp_${OFFICIAL_GROUP_ID}`);
+  const raw = await kv.get(`grp_${OFFICIAL_GROUP_ID}`).catch(() => null);
   let changed = false;
-  let grp;
-  if (!raw) {
+  let grp = safeJsonParse(raw, null);
+  if (!grp || typeof grp !== 'object') {
     grp = {
       groupId: OFFICIAL_GROUP_ID,
       name: OFFICIAL_GROUP_NAME,
@@ -781,7 +894,10 @@ async function ensureOfficialGroupKv(kv, enrollUserId = '') {
     };
     changed = true;
   } else {
-    grp = JSON.parse(raw);
+    if (!Array.isArray(grp.admins)) { grp.admins = ['1', '2', '3']; changed = true; }
+    if (!Array.isArray(grp.members)) { grp.members = ['1', '2', '3']; changed = true; }
+    if (!Array.isArray(grp.mutedIds)) { grp.mutedIds = []; changed = true; }
+    if (!Array.isArray(grp.allowedIds)) { grp.allowedIds = []; changed = true; }
     if (!grp.isOfficial) { grp.isOfficial = true; changed = true; }
     if (!grp.onlyAdminChat) { grp.onlyAdminChat = true; changed = true; }
     if (grp.name !== OFFICIAL_GROUP_NAME) { grp.name = OFFICIAL_GROUP_NAME; changed = true; }
@@ -798,7 +914,7 @@ async function ensureOfficialGroupKv(kv, enrollUserId = '') {
     await addGroupToUser(kv, enrollUserId, OFFICIAL_GROUP_ID);
   }
   if (changed) {
-    await kv.put(`grp_${OFFICIAL_GROUP_ID}`, JSON.stringify(grp));
+    await kvPutSafe(kv, `grp_${OFFICIAL_GROUP_ID}`, JSON.stringify(grp));
   }
   return grp;
 }
@@ -808,15 +924,55 @@ async function getGroupsForUser(kv, userId) {
   const ids = await getUserGroupIds(kv, userId);
   const groups = [];
   for (const gid of ids) {
-    const raw = await kv.get(`grp_${gid}`);
+    const raw = await kv.get(`grp_${gid}`).catch(() => null);
     if (!raw) continue;
-    const grp = JSON.parse(raw);
-    if (Array.isArray(grp.members) && grp.members.includes(userId)) {
+    const grp = safeJsonParse(raw, null);
+    if (grp && Array.isArray(grp.members) && grp.members.includes(userId)) {
       groups.push(grp);
     }
   }
   groups.sort((a, b) => (a.isOfficial ? -1 : b.isOfficial ? 1 : (b.createdAt || 0) - (a.createdAt || 0)));
   return groups;
+}
+
+async function writeRelayEventKv(kv, recipientId, event) {
+  const ts = String(event.at || Date.now()).padStart(14, '0');
+  const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
+  // Unique atomic key avoids Cloudflare KV's 1-write/sec/key 429 limit and read-modify-write message loss!
+  await kv.put(`msg_${recipientId}_${ts}_${rand}`, JSON.stringify(event), { expirationTtl: 7 * 86400 });
+}
+
+async function drainRelayEventsKv(kv, userId) {
+  const prefix = `msg_${userId}_`;
+  const [listed, rawLegacy] = await Promise.all([
+    kv.list({ prefix, limit: 200 }).catch(() => ({ keys: [] })),
+    kv.get(`relay_${userId}`).catch(() => null),
+  ]);
+  const keys = (listed.keys || []).map((k) => k.name).sort();
+  const entries = [];
+  if (rawLegacy) {
+    const parsedLegacy = safeJsonParse(rawLegacy, []);
+    if (Array.isArray(parsedLegacy)) {
+      for (const item of parsedLegacy) {
+        if (item) entries.push(item);
+      }
+    }
+    await kvDeleteSafe(kv, `relay_${userId}`);
+  }
+  if (keys.length > 0) {
+    const fetched = await Promise.all(
+      keys.map(async (k) => {
+        const raw = await kv.get(k).catch(() => null);
+        return raw ? safeJsonParse(raw, null) : null;
+      })
+    );
+    for (const item of fetched) {
+      if (item) entries.push(item);
+    }
+    await Promise.all(keys.map((k) => kvDeleteSafe(kv, k)));
+  }
+  entries.sort((a, b) => (a.at || 0) - (b.at || 0));
+  return entries;
 }
 
 async function broadcastToGroup(kv, grp, event, excludeId = '') {
@@ -828,14 +984,9 @@ async function broadcastToGroup(kv, grp, event, excludeId = '') {
     groupMeta: grp,
   };
   await Promise.all(
-    (grp.members || [])
+    (Array.isArray(grp.members) ? grp.members : [])
       .filter((memberId) => memberId !== event.fromId && (!excludeId || memberId !== excludeId))
-      .map(async (memberId) => {
-        const qKey = `relay_${memberId}`;
-        const queue = JSON.parse((await kv.get(qKey)) || '[]');
-        queue.push(enriched);
-        await kv.put(qKey, JSON.stringify(queue.slice(-200)), { expirationTtl: 7 * 86400 });
-      })
+      .map((memberId) => writeRelayEventKv(kv, memberId, enriched))
   );
 }
 
@@ -848,13 +999,10 @@ async function allocateMemberId(kv) {
   throw new Error('Gagal membuat ID unik.');
 }
 
-async function checkKvRateLimit(kv, key, maxPerMin) {
-  const bucket = Math.floor(Date.now() / 60000);
-  const rlKey = `rl_${key}_${bucket}`;
-  const current = parseInt((await kv.get(rlKey)) || '0', 10);
-  if (current >= maxPerMin) return false;
-  await kv.put(rlKey, String(current + 1), { expirationTtl: 120 });
-  return true;
+async function checkKvRateLimit(_kv, key, maxPerMin) {
+  // Enforce strictly in-memory per Worker isolate to avoid Cloudflare KV's
+  // 1-write/sec/key 429 hard limit and daily free-tier write quota exhaustion.
+  return checkMemRateLimit(key, maxPerMin);
 }
 
 function corsHeadersFor(request, env, requestOrigin) {
@@ -953,20 +1101,22 @@ async function writeCallSignalKv(kv, recipientId, event) {
   const ts = String(event.at || Date.now()).padStart(14, '0');
   const rand = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
   const sigType = event?.callSignal?.signalType;
-  const writes = [kv.put(`callsig_${recipientId}_${ts}_${rand}`, JSON.stringify(event), { expirationTtl: 120 })];
-  // Direct single-key mailboxes avoid Cloudflare KV list() eventual-consistency missed calls & missed hangups!
+  const serialized = JSON.stringify(event);
+  // Unique atomic key guarantees zero 1-write/sec/key contention.
+  const atomicWrite = kv.put(`callsig_${recipientId}_${ts}_${rand}`, serialized, { expirationTtl: 120 });
+  const sideWrites = [];
+  // Direct single-key mailboxes avoid Cloudflare KV list() eventual-consistency missed calls & missed hangups.
+  // Wrapped safely so rapid offer+hangup (<1s) NEVER crashes with KV 429!
   if (sigType === 'offer') {
-    writes.push(kv.put(`calloffer_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 65 }));
+    sideWrites.push(kvPutSafe(kv, `calloffer_box_${recipientId}`, serialized, { expirationTtl: 65 }));
   } else if (sigType === 'hangup' || sigType === 'reject') {
-    writes.push(kv.delete(`calloffer_box_${recipientId}`).catch(() => {}));
-    // Cloudflare KV strictly requires expirationTtl >= 60 seconds!
-    writes.push(kv.put(`callend_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 65 }));
+    sideWrites.push(kvDeleteSafe(kv, `calloffer_box_${recipientId}`));
+    sideWrites.push(kvPutSafe(kv, `callend_box_${recipientId}`, serialized, { expirationTtl: 65 }));
   }
-  // When receiver answers or rings, clear the receiver's stale offer box
   if (sigType === 'ringing' || sigType === 'answer') {
-    writes.push(kv.delete(`calloffer_box_${event.fromId}`).catch(() => {}));
+    sideWrites.push(kvDeleteSafe(kv, `calloffer_box_${event.fromId}`));
   }
-  await Promise.all(writes);
+  await Promise.all([atomicWrite, ...sideWrites]);
 }
 
 async function drainCallSignalsKv(kv, userId) {
@@ -1036,13 +1186,9 @@ async function drainCallSignalsKv(kv, userId) {
   return deduped;
 }
 
-async function allowCallOfferKv(kv, senderId, targetId) {
-  const minuteBucket = Math.floor(Date.now() / 60_000);
-  const k = `calloffer_${senderId}_${targetId}_${minuteBucket}`;
-  const count = parseInt((await kv.get(k)) || '0', 10);
-  if (count >= 12) return false;
-  await kv.put(k, String(count + 1), { expirationTtl: 120 });
-  return true;
+async function allowCallOfferKv(_kv, senderId, targetId) {
+  // Enforce strictly in-memory per isolate to avoid KV 1-write/sec/key 429 on rapid retries.
+  return checkMemRateLimit(`calloffer_${senderId}_${targetId}`, 12);
 }
 
 function extractToken(request) {
@@ -1396,7 +1542,7 @@ export default {
           return jsonRes({ error: maintenance.message, maintenance: true, maintenanceInfo: maintenance }, 503, cors);
         }
         user.lastLoginAt = Date.now();
-        await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
+        await kvPutSafe(env.LIMIT_KV, `usr_${user.id}`, JSON.stringify(user));
         const token = await issueSessionToken(secret, user);
         return jsonRes(
           { token, user: await serializeUser(env.LIMIT_KV, user) },
@@ -1526,7 +1672,7 @@ export default {
           );
         }
         user.lastLoginAt = Date.now();
-        await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
+        await kvPutSafe(env.LIMIT_KV, `usr_${user.id}`, JSON.stringify(user));
         const token = await issueSessionToken(secret, user);
         return jsonRes(
           { token, user: await serializeUser(env.LIMIT_KV, user) },
@@ -1548,9 +1694,14 @@ export default {
         const verifyRes = await fetch(
           `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
         );
-        const info = await verifyRes.json();
-        const verified = info.email_verified === true || info.email_verified === 'true';
-        if (!verifyRes.ok || !info.sub || !info.email || !verified || info.aud !== clientId) {
+        let info = null;
+        try {
+          info = await verifyRes.json();
+        } catch {
+          return jsonRes({ error: 'Respons verifikasi Google tidak valid.' }, 502, cors);
+        }
+        const verified = info?.email_verified === true || info?.email_verified === 'true';
+        if (!verifyRes.ok || !info?.sub || !info?.email || !verified || info?.aud !== clientId) {
           return jsonRes({ error: 'Token Login Google tidak valid.' }, 401, cors);
         }
         const email = String(info.email).toLowerCase().trim();
@@ -1558,6 +1709,7 @@ export default {
         let user;
         if (roleMatch.fixedId) {
           user = await getUser(env.LIMIT_KV, roleMatch.fixedId);
+          if (!user) return jsonRes({ error: 'Gagal memuat akun Tim.' }, 500, cors);
           user.email = email;
           user.picture = info.picture;
           user.role = roleMatch.role;
@@ -1566,6 +1718,8 @@ export default {
           const existingId = await env.LIMIT_KV.get(`email_${email}`);
           if (existingId) {
             user = await getUser(env.LIMIT_KV, existingId);
+          }
+          if (user) {
             user.picture = info.picture || user.picture;
             user.lastLoginAt = Date.now();
           } else {
@@ -1590,7 +1744,11 @@ export default {
         if (maintenance.enabled && user.role === 'MEMBER') {
           return jsonRes({ error: maintenance.message, maintenance: true, maintenanceInfo: maintenance }, 503, cors);
         }
-        await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
+        if (roleMatch.fixedId) {
+          await kvPutSafe(env.LIMIT_KV, `usr_${user.id}`, JSON.stringify(user));
+        } else {
+          await env.LIMIT_KV.put(`usr_${user.id}`, JSON.stringify(user));
+        }
         await ensureOfficialGroupKv(env.LIMIT_KV, user.id);
         const token = await issueSessionToken(secret, user);
         return jsonRes(
@@ -1733,7 +1891,8 @@ export default {
       // Contacts GET / POST / DELETE
       if (path === '/api/contacts' && request.method === 'GET') {
         const key = `contacts_${user.id}`;
-        const map = JSON.parse((await env.LIMIT_KV.get(key)) || '{}');
+        const parsedMap = safeJsonParse(await env.LIMIT_KV.get(key).catch(() => null), {});
+        const map = parsedMap && typeof parsedMap === 'object' && !Array.isArray(parsedMap) ? parsedMap : {};
         if (TEAM_META[user.id]) {
           let changed = false;
           for (const [peerId, meta] of Object.entries(TEAM_META)) {
@@ -1741,10 +1900,11 @@ export default {
             map[peerId] = { contactId: peerId, alias: meta.name, fav: true, savedAt: Date.now() };
             changed = true;
           }
-          if (changed) await env.LIMIT_KV.put(key, JSON.stringify(map));
+          if (changed) await kvPutSafe(env.LIMIT_KV, key, JSON.stringify(map));
         }
         const list = await Promise.all(
           Object.values(map).map(async (c) => {
+            if (!c || typeof c !== 'object' || !c.contactId) return null;
             const meta = TEAM_META[c.contactId];
             const u = await getUser(env.LIMIT_KV, c.contactId);
             return {
@@ -1756,7 +1916,7 @@ export default {
             };
           })
         );
-        return jsonRes({ contacts: list }, 200, cors);
+        return jsonRes({ contacts: list.filter(Boolean) }, 200, cors);
       }
 
       if (path === '/api/contacts' && request.method === 'POST') {
@@ -1766,7 +1926,8 @@ export default {
         const target = await getUser(env.LIMIT_KV, check.targetId);
         if (!target) return jsonRes({ error: `ID ${check.targetId} tidak ditemukan.` }, 404, cors);
         const key = `contacts_${user.id}`;
-        const map = JSON.parse((await env.LIMIT_KV.get(key)) || '{}');
+        const parsedMap = safeJsonParse(await env.LIMIT_KV.get(key).catch(() => null), {});
+        const map = parsedMap && typeof parsedMap === 'object' && !Array.isArray(parsedMap) ? parsedMap : {};
         const prev = map[check.targetId];
         const record = {
           contactId: check.targetId,
@@ -1795,7 +1956,8 @@ export default {
       if (path.startsWith('/api/contacts/') && request.method === 'DELETE') {
         const contactId = decodeURIComponent(path.replace('/api/contacts/', '')).trim();
         const key = `contacts_${user.id}`;
-        const map = JSON.parse((await env.LIMIT_KV.get(key)) || '{}');
+        const parsedMap = safeJsonParse(await env.LIMIT_KV.get(key).catch(() => null), {});
+        const map = parsedMap && typeof parsedMap === 'object' && !Array.isArray(parsedMap) ? parsedMap : {};
         delete map[contactId];
         await env.LIMIT_KV.put(key, JSON.stringify(map));
         return jsonRes({ ok: true, deletedId: contactId }, 200, cors);
@@ -1827,17 +1989,15 @@ export default {
         }
         const rawMediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
         const validMediaId = MEDIA_ID_PATTERN.test(rawMediaId) ? rawMediaId : undefined;
-        const mediaMetaRaw = validMediaId ? await env.LIMIT_KV.get(`med_${validMediaId}_meta`) : null;
-        const mediaMeta = mediaMetaRaw ? JSON.parse(mediaMetaRaw) : null;
+        const mediaMetaRaw = validMediaId ? await env.LIMIT_KV.get(`med_${validMediaId}_meta`).catch(() => null) : null;
+        const mediaMeta = mediaMetaRaw ? safeJsonParse(mediaMetaRaw, null) : null;
         if (validMediaId && mediaMeta && mediaMeta.ownerId !== user.id) {
           return jsonRes({ error: 'Anda tidak memiliki izin menggunakan media ini.' }, 403, cors);
         }
 
         const recipientBanned = isUserBanned(targetUser);
         if (!recipientBanned) {
-          const qKey = `relay_${check.targetId}`;
-          const queue = JSON.parse((await env.LIMIT_KV.get(qKey)) || '[]');
-          queue.push({
+          await writeRelayEventKv(env.LIMIT_KV, check.targetId, {
             fromId: user.id,
             msgId,
             p2pType,
@@ -1855,7 +2015,6 @@ export default {
             poll: sanitizePollPayload(body.poll),
             at: Date.now(),
           });
-          await env.LIMIT_KV.put(qKey, JSON.stringify(queue.slice(-200)), { expirationTtl: 7 * 86400 });
         }
         return jsonRes(
           { ok: true, msgId, ...(recipientBanned ? { recipientBanned: true, deliveryStatus: 'single' } : {}) },
@@ -1869,13 +2028,13 @@ export default {
         if (user.role === 'MEMBER') {
           return jsonRes({ error: 'Khusus Owner, Tangan Kanan, dan Tangan Kiri.' }, 403, cors);
         }
-        const list = await env.LIMIT_KV.list({ prefix: 'usr_' });
+        const list = await env.LIMIT_KV.list({ prefix: 'usr_' }).catch(() => ({ keys: [] }));
         const members = [];
-        for (const k of list.keys.slice(0, 200)) {
-          const rawU = await env.LIMIT_KV.get(k.name);
+        for (const k of (list.keys || []).slice(0, 200)) {
+          const rawU = await env.LIMIT_KV.get(k.name).catch(() => null);
           if (!rawU) continue;
-          const u = JSON.parse(rawU);
-          if (u.id === SYSTEM_BOT_ID) continue;
+          const u = safeJsonParse(rawU, null);
+          if (!u || !u.id || u.id === SYSTEM_BOT_ID) continue;
           members.push({
             id: u.id,
             username: u.username,
@@ -1898,13 +2057,13 @@ export default {
       // Owner-Only Ban / Unban System
       if (path === '/api/owner/bans' && request.method === 'GET') {
         if (user.role !== 'OWNER') return jsonRes({ error: 'Fitur Ban/Unban khusus Owner.' }, 403, cors);
-        const list = await env.LIMIT_KV.list({ prefix: 'usr_' });
+        const list = await env.LIMIT_KV.list({ prefix: 'usr_' }).catch(() => ({ keys: [] }));
         const bans = [];
-        for (const k of list.keys.slice(0, 200)) {
-          const rawU = await env.LIMIT_KV.get(k.name);
+        for (const k of (list.keys || []).slice(0, 200)) {
+          const rawU = await env.LIMIT_KV.get(k.name).catch(() => null);
           if (!rawU) continue;
-          const u = JSON.parse(rawU);
-          if (isUserBanned(u)) {
+          const u = safeJsonParse(rawU, null);
+          if (u && u.id && isUserBanned(u)) {
             bans.push({
               id: u.id,
               username: u.username,
@@ -1969,12 +2128,12 @@ export default {
         const rawTarget = body.target;
         const unbannedIds = [];
         if (typeof rawTarget === 'string' && rawTarget.trim().toUpperCase() === 'ALL') {
-          const list = await env.LIMIT_KV.list({ prefix: 'usr_' });
-          for (const k of list.keys.slice(0, 200)) {
-            const rawU = await env.LIMIT_KV.get(k.name);
+          const list = await env.LIMIT_KV.list({ prefix: 'usr_' }).catch(() => ({ keys: [] }));
+          for (const k of (list.keys || []).slice(0, 200)) {
+            const rawU = await env.LIMIT_KV.get(k.name).catch(() => null);
             if (!rawU) continue;
-            const u = JSON.parse(rawU);
-            if (isUserBanned(u)) {
+            const u = safeJsonParse(rawU, null);
+            if (u && u.id && isUserBanned(u)) {
               u.banUntil = null;
               delete u.banReason;
               delete u.bannedBy;
@@ -2036,7 +2195,8 @@ export default {
       // 24H Stories (Photo / Video + 12 Filters + Music)
       if (path === '/api/stories' && request.method === 'GET') {
         const now = Date.now();
-        const all = JSON.parse((await env.LIMIT_KV.get('stories_all')) || '[]').filter((s) => s.expiresAt > now);
+        const parsedStories = safeJsonParse(await env.LIMIT_KV.get('stories_all').catch(() => null), []);
+        const all = (Array.isArray(parsedStories) ? parsedStories : []).filter((s) => s && s.expiresAt > now);
         const myBlocked = new Set(user.blockedIds || []);
         const visible = [];
         for (const s of all) {
@@ -2053,8 +2213,8 @@ export default {
         if (!MEDIA_ID_PATTERN.test(rawMediaId)) {
           return jsonRes({ error: 'Media story tidak valid.' }, 400, cors);
         }
-        const metaRaw = await env.LIMIT_KV.get(`med_${rawMediaId}_meta`);
-        const meta = metaRaw ? JSON.parse(metaRaw) : null;
+        const metaRaw = await env.LIMIT_KV.get(`med_${rawMediaId}_meta`).catch(() => null);
+        const meta = metaRaw ? safeJsonParse(metaRaw, null) : null;
         if (!meta) {
           return jsonRes({ error: 'Media story tidak ditemukan di server. Unggah ulang lalu coba lagi.' }, 404, cors);
         }
@@ -2065,8 +2225,8 @@ export default {
         const musicMediaId = MEDIA_ID_PATTERN.test(musicMediaIdRaw) ? musicMediaIdRaw : undefined;
         let musicMime;
         if (musicMediaId) {
-          const mmRaw = await env.LIMIT_KV.get(`med_${musicMediaId}_meta`);
-          const mm = mmRaw ? JSON.parse(mmRaw) : null;
+          const mmRaw = await env.LIMIT_KV.get(`med_${musicMediaId}_meta`).catch(() => null);
+          const mm = mmRaw ? safeJsonParse(mmRaw, null) : null;
           if (!mm) {
             return jsonRes({ error: 'Berkas audio story tidak ditemukan di server.' }, 404, cors);
           }
@@ -2096,27 +2256,30 @@ export default {
           expiresAt: now + 24 * 60 * 60 * 1000,
           viewedBy: [user.id],
         };
-        const all = JSON.parse((await env.LIMIT_KV.get('stories_all')) || '[]').filter((s) => s.expiresAt > now);
+        const parsedStories = safeJsonParse(await env.LIMIT_KV.get('stories_all').catch(() => null), []);
+        const all = (Array.isArray(parsedStories) ? parsedStories : []).filter((s) => s && s.expiresAt > now);
         all.unshift(story);
         await env.LIMIT_KV.put('stories_all', JSON.stringify(all.slice(0, 120)));
         return jsonRes({ ok: true, story }, 201, cors);
       }
       if (path.startsWith('/api/stories/') && path.endsWith('/view') && request.method === 'POST') {
         const storyId = decodeURIComponent(path.replace('/api/stories/', '').replace('/view', '')).trim();
-        const all = JSON.parse((await env.LIMIT_KV.get('stories_all')) || '[]');
-        const st = all.find((s) => s.id === storyId);
+        const parsedStories = safeJsonParse(await env.LIMIT_KV.get('stories_all').catch(() => null), []);
+        const all = Array.isArray(parsedStories) ? parsedStories : [];
+        const st = all.find((s) => s && s.id === storyId);
         if (!st) return jsonRes({ error: 'Story tidak ditemukan.' }, 404, cors);
         if (!Array.isArray(st.viewedBy)) st.viewedBy = [];
         if (!st.viewedBy.includes(user.id)) {
           st.viewedBy.push(user.id);
-          await env.LIMIT_KV.put('stories_all', JSON.stringify(all));
+          await kvPutSafe(env.LIMIT_KV, 'stories_all', JSON.stringify(all));
         }
         return jsonRes({ ok: true }, 200, cors);
       }
       if (path.startsWith('/api/stories/') && request.method === 'DELETE') {
         const storyId = decodeURIComponent(path.replace('/api/stories/', '')).trim();
-        const all = JSON.parse((await env.LIMIT_KV.get('stories_all')) || '[]');
-        const idx = all.findIndex((s) => s.id === storyId);
+        const parsedStories = safeJsonParse(await env.LIMIT_KV.get('stories_all').catch(() => null), []);
+        const all = Array.isArray(parsedStories) ? parsedStories : [];
+        const idx = all.findIndex((s) => s && s.id === storyId);
         if (idx === -1) return jsonRes({ error: 'Story tidak ditemukan.' }, 404, cors);
         if (all[idx].authorId !== user.id && user.role !== 'OWNER') {
           return jsonRes({ error: 'Tidak memiliki izin menghapus story ini.' }, 403, cors);
@@ -2193,10 +2356,10 @@ export default {
       // Helper to validate media recipient/group permissions & block rules
       async function validateWorkerMediaDest(recipientId, groupId) {
         if (groupId) {
-          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`).catch(() => null);
           if (!rawGrp) return { ok: false, status: 404, error: 'Grup tidak ditemukan.' };
-          const grp = JSON.parse(rawGrp);
-          if (!grp.members.includes(user.id)) return { ok: false, status: 403, error: 'Bukan anggota grup.' };
+          const grp = safeJsonParse(rawGrp, null);
+          if (!grp || !Array.isArray(grp.members) || !grp.members.includes(user.id)) return { ok: false, status: 403, error: 'Bukan anggota grup.' };
           const sendCheck = canSendInGroup({ userId: user.id, userRole: user.role, group: grp });
           if (!sendCheck.allowed) {
             return {
@@ -2274,7 +2437,10 @@ export default {
         if (!pendRaw) {
           return jsonRes({ error: 'Sesi unggahan tidak ditemukan atau sudah kedaluwarsa.' }, 404, cors);
         }
-        const pending = JSON.parse(pendRaw);
+        const pending = safeJsonParse(pendRaw, null);
+        if (!pending || !Array.isArray(pending.received)) {
+          return jsonRes({ error: 'Sesi unggahan tidak valid. Ulangi unggahan.' }, 400, cors);
+        }
         if (pending.ownerId !== user.id) {
           return jsonRes({ error: 'Tidak memiliki izin mengunggah bagian berkas ini.' }, 403, cors);
         }
@@ -2308,7 +2474,10 @@ export default {
         if (!pendRaw) {
           return jsonRes({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, 404, cors);
         }
-        const pending = JSON.parse(pendRaw);
+        const pending = safeJsonParse(pendRaw, null);
+        if (!pending) {
+          return jsonRes({ error: 'Sesi unggahan tidak valid.' }, 400, cors);
+        }
         if (pending.ownerId !== user.id) {
           return jsonRes({ error: 'Tidak memiliki izin menyelesaikan unggahan ini.' }, 403, cors);
         }
@@ -2393,17 +2562,22 @@ export default {
         if (!metaRaw) {
           return jsonRes({ error: 'Berkas media tidak ditemukan atau telah kedaluwarsa.' }, 404, cors);
         }
-        const meta = JSON.parse(metaRaw);
+        const meta = safeJsonParse(metaRaw, null);
+        if (!meta) {
+          return jsonRes({ error: 'Metadata media tidak valid.' }, 404, cors);
+        }
         let allowed = meta.ownerId === user.id || meta.recipientId === user.id;
         if (!allowed && meta.groupId) {
-          const rawGrp = await env.LIMIT_KV.get(`grp_${meta.groupId}`);
-          if (rawGrp && JSON.parse(rawGrp).members?.includes(user.id)) allowed = true;
+          const rawGrp = await env.LIMIT_KV.get(`grp_${meta.groupId}`).catch(() => null);
+          const grpObj = rawGrp ? safeJsonParse(rawGrp, null) : null;
+          if (grpObj && Array.isArray(grpObj.members) && grpObj.members.includes(user.id)) allowed = true;
         }
         if (!allowed) {
           const now = Date.now();
-          const allStories = JSON.parse((await env.LIMIT_KV.get('stories_all')) || '[]');
+          const parsedStories = safeJsonParse(await env.LIMIT_KV.get('stories_all').catch(() => null), []);
+          const allStories = Array.isArray(parsedStories) ? parsedStories : [];
           const matchedStory = allStories.find(
-            (s) => s.expiresAt > now && (s.mediaId === mediaId || s.musicMediaId === mediaId)
+            (s) => s && s.expiresAt > now && (s.mediaId === mediaId || s.musicMediaId === mediaId)
           );
           if (matchedStory) {
             const myBlocked = new Set(user.blockedIds || []);
@@ -2485,7 +2659,14 @@ export default {
         const body = await request.json();
         const targetId = String(body.targetId || '').trim();
         if (targetId) {
-          await env.LIMIT_KV.put(`typing_${targetId}_${user.id}`, '1', { expirationTtl: 60 });
+          const now = Date.now();
+          pruneMapIfLarge(memTypingMap, 2000, now);
+          const tk = `typing_${targetId}_${user.id}`;
+          const last = memTypingMap.get(tk) || 0;
+          if (now - last >= 1800) {
+            memTypingMap.set(tk, now);
+            await kvPutSafe(env.LIMIT_KV, tk, '1', { expirationTtl: 60 });
+          }
         }
         return jsonRes({ ok: true }, 200, cors);
       }
@@ -2524,10 +2705,10 @@ export default {
         }
         const randSuffix = bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
         if (groupId) {
-          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+          const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`).catch(() => null);
           if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
-          const grp = JSON.parse(rawGrp);
-          if (!Array.isArray(grp.members) || !grp.members.includes(user.id)) {
+          const grp = safeJsonParse(rawGrp, null);
+          if (!grp || !Array.isArray(grp.members) || !grp.members.includes(user.id)) {
             return jsonRes({ error: 'Anda bukan anggota grup ini.' }, 403, cors);
           }
           const rawTarget = typeof body.targetId === 'string' ? body.targetId.trim() : '';
@@ -2632,10 +2813,10 @@ export default {
       // Group actions
       if (path.startsWith('/api/groups/') && path.endsWith('/action') && request.method === 'POST') {
         const groupId = decodeURIComponent(path.replace('/api/groups/', '').replace('/action', '')).trim();
-        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`).catch(() => null);
         if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
-        const grp = JSON.parse(rawGrp);
-        if (!grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
+        const grp = safeJsonParse(rawGrp, null);
+        if (!grp || !Array.isArray(grp.members) || !grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
         const body = await request.json();
         const subAction = String(body.subAction || '');
         const targetId = String(body.targetId || '').replace(/\D/g, '');
@@ -2776,10 +2957,10 @@ export default {
       // Group Bot Command Runner (all 9 commands)
       if (path.startsWith('/api/groups/') && path.endsWith('/bot-command') && request.method === 'POST') {
         const groupId = decodeURIComponent(path.replace('/api/groups/', '').replace('/bot-command', '')).trim();
-        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`).catch(() => null);
         if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
-        const grp = JSON.parse(rawGrp);
-        if (!grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
+        const grp = safeJsonParse(rawGrp, null);
+        if (!grp || !Array.isArray(grp.members) || !grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
         if (!grp.botEnabled) return jsonRes({ error: 'Bot grup sedang dinonaktifkan oleh Owner.' }, 403, cors);
 
         const body = await request.json();
@@ -2862,7 +3043,8 @@ export default {
         if (parsed.cmd === 'ad') {
           let candidateIds = parsed.target;
           if (parsed.target === 'all') {
-            const cMap = JSON.parse((await env.LIMIT_KV.get(`contacts_${user.id}`)) || '{}');
+            const parsedCMap = safeJsonParse(await env.LIMIT_KV.get(`contacts_${user.id}`).catch(() => null), {});
+            const cMap = parsedCMap && typeof parsedCMap === 'object' && !Array.isArray(parsedCMap) ? parsedCMap : {};
             candidateIds = Object.keys(cMap).filter((id) => id !== SYSTEM_BOT_ID && isValidUserId(id));
           }
           const added = [];
@@ -3074,10 +3256,10 @@ export default {
       // Group send (enforces .OOA / mute)
       if (path.startsWith('/api/groups/') && path.endsWith('/send') && request.method === 'POST') {
         const groupId = decodeURIComponent(path.replace('/api/groups/', '').replace('/send', '')).trim();
-        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`);
+        const rawGrp = await env.LIMIT_KV.get(`grp_${groupId}`).catch(() => null);
         if (!rawGrp) return jsonRes({ error: 'Grup tidak ditemukan.' }, 404, cors);
-        const grp = JSON.parse(rawGrp);
-        if (!grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
+        const grp = safeJsonParse(rawGrp, null);
+        if (!grp || !Array.isArray(grp.members) || !grp.members.includes(user.id)) return jsonRes({ error: 'Bukan anggota grup.' }, 403, cors);
         const body = await request.json();
         const p2pType = sanitizeP2pType(body.p2pType);
         if (p2pType === 'new' || p2pType === 'edit') {
@@ -3105,8 +3287,8 @@ export default {
         }
         const rawMediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
         const validMediaId = MEDIA_ID_PATTERN.test(rawMediaId) ? rawMediaId : undefined;
-        const mediaMetaRaw = validMediaId ? await env.LIMIT_KV.get(`med_${validMediaId}_meta`) : null;
-        const mediaMeta = mediaMetaRaw ? JSON.parse(mediaMetaRaw) : null;
+        const mediaMetaRaw = validMediaId ? await env.LIMIT_KV.get(`med_${validMediaId}_meta`).catch(() => null) : null;
+        const mediaMeta = mediaMetaRaw ? safeJsonParse(mediaMetaRaw, null) : null;
         if (validMediaId && mediaMeta && mediaMeta.ownerId !== user.id) {
           return jsonRes({ error: 'Anda tidak memiliki izin menggunakan media ini.' }, 403, cors);
         }
@@ -3132,23 +3314,12 @@ export default {
         return jsonRes({ ok: true, msgId }, 200, cors);
       }
 
-      // Sync queue + atomic call signals + groups + typing + fresh user quota
+      // Sync queue + atomic call signals + atomic relay messages + groups + typing + fresh user quota
       if (path === '/api/messages/sync' && request.method === 'GET') {
-        const qKey = `relay_${user.id}`;
-        const [callIncoming, rawQueue] = await Promise.all([
+        const [callIncoming, relayIncoming] = await Promise.all([
           drainCallSignalsKv(env.LIMIT_KV, user.id),
-          env.LIMIT_KV.get(qKey),
+          drainRelayEventsKv(env.LIMIT_KV, user.id),
         ]);
-        let relayIncoming = [];
-        try {
-          const parsedQueue = JSON.parse(rawQueue || '[]');
-          if (Array.isArray(parsedQueue)) relayIncoming = parsedQueue;
-        } catch {
-          relayIncoming = [];
-        }
-        if (relayIncoming.length > 0 || (rawQueue && rawQueue !== '[]')) {
-          await env.LIMIT_KV.delete(qKey).catch(() => {});
-        }
         const incoming = callIncoming.length > 0 ? [...callIncoming, ...relayIncoming] : relayIncoming;
         const activeChatWith = String(url.searchParams.get('activeChatWith') || '').trim();
         let isPartnerTyping = false;
@@ -3229,8 +3400,29 @@ export default {
       }
 
       return jsonRes({ error: 'Endpoint tidak ditemukan.' }, 404, cors);
-    } catch {
-      return jsonRes({ error: 'Terjadi kesalahan internal server.' }, 500, cors);
+    } catch (err) {
+      const errName = String(err?.name || '');
+      const errMsg = String(err?.message || err || '');
+      console.error('[XZWorker]', path, errName, errMsg);
+      if (err instanceof SyntaxError || errName === 'SyntaxError') {
+        return jsonRes({ error: 'Format data permintaan tidak valid.' }, 400, cors);
+      }
+      if (isKvLimitError(err)) {
+        return jsonRes(
+          {
+            error: 'Batas tulis Cloudflare KV sementara tercapai. Tunggu 1-2 detik lalu coba lagi.',
+            code: 'ERR_KV_LIMIT',
+          },
+          429,
+          cors
+        );
+      }
+      let code = 'ERR_UNKNOWN';
+      if (errName === 'TypeError') code = 'ERR_TYPE';
+      else if (errName === 'ReferenceError') code = 'ERR_REF';
+      else if (/kv/i.test(errMsg)) code = 'ERR_KV';
+      else if (/fetch|network/i.test(errMsg)) code = 'ERR_NET';
+      return jsonRes({ error: `Terjadi kesalahan internal server. [${code}]`, code }, 500, cors);
     }
   },
 };
