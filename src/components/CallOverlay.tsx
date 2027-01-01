@@ -1057,6 +1057,22 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const hangupOrReject = () => {
     const sigType = status === 'ringing' ? 'reject' : 'hangup';
+    const sendEndWithRetry = (
+      payload: {
+        targetId: string;
+        groupId?: string;
+        callId: string;
+        kind: 'voice' | 'video';
+        signalType: 'hangup' | 'reject';
+      },
+      attempt = 0
+    ) => {
+      void onSendSignalRef.current(payload).catch(() => {
+        if (attempt < 1) {
+          window.setTimeout(() => sendEndWithRetry(payload, attempt + 1), 300);
+        }
+      });
+    };
     if (call.isGroup) {
       const targets = new Set<string>([
         ...(call.memberIds || []).filter((id) => id !== currentUserId && id !== '0'),
@@ -1064,21 +1080,21 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       ]);
       if (call.fromId && call.fromId !== currentUserId) targets.add(call.fromId);
       targets.forEach((tid) => {
-        void onSendSignalRef.current({
+        sendEndWithRetry({
           targetId: tid,
           ...(call.groupId ? { groupId: call.groupId } : {}),
           callId: call.callId,
           kind: call.kind,
           signalType: sigType,
-        }).catch(() => {});
+        });
       });
     } else {
-      void onSendSignalRef.current({
+      sendEndWithRetry({
         targetId: call.peerId,
         callId: call.callId,
         kind: call.kind,
         signalType: sigType,
-      }).catch(() => {});
+      });
     }
     cleanupAll();
     onEndRef.current(

@@ -566,6 +566,20 @@ export function ChatWorkspace({
 
       // Dispatch ephemeral WebRTC call signaling events immediately (never stored in chat thread)
       const chatEvents: RelayEvent[] = [];
+      // Collect any callIds terminated in this same batch so stale offers never flash open
+      const batchEndedCallIds = new Set<string>();
+      for (const ev of events) {
+        if (
+          ev.p2pType === 'call_signal' &&
+          ev.callSignal &&
+          (ev.callSignal.signalType === 'hangup' || ev.callSignal.signalType === 'reject') &&
+          !ev.callSignal.groupId &&
+          !ev.isGroup
+        ) {
+          batchEndedCallIds.add(ev.callSignal.callId);
+        }
+      }
+
       for (const ev of events) {
         if (ev.p2pType === 'call_signal' && ev.callSignal) {
           const sig = ev.callSignal;
@@ -577,7 +591,32 @@ export function ChatWorkspace({
               if (first) seenCallMsgIdsRef.current.delete(first);
             }
           }
-          if (endedCallIdsRef.current.has(sig.callId)) {
+          // Preemptively kill active 1:1 call IMMEDIATELY on hangup/reject without waiting for WebRTC queue
+          const isGroupSig = Boolean(sig.groupId || ev.isGroup);
+          if ((sig.signalType === 'hangup' || sig.signalType === 'reject') && !isGroupSig) {
+            endedCallIdsRef.current.add(sig.callId);
+            if (endedCallIdsRef.current.size > 30) {
+              const first = endedCallIdsRef.current.values().next().value;
+              if (first) endedCallIdsRef.current.delete(first);
+            }
+            const currCall = activeCallRef.current;
+            if (currCall && currCall.callId === sig.callId && !currCall.isGroup) {
+              activeCallRef.current = null;
+              setActiveCall(null);
+              setCallSignalQueue([]);
+              showToast(
+                sig.signalType === 'reject'
+                  ? lang === 'en'
+                    ? 'Call declined.'
+                    : 'Panggilan ditolak.'
+                  : lang === 'en'
+                    ? 'Call ended.'
+                    : 'Panggilan selesai.'
+              );
+            }
+            continue;
+          }
+          if (endedCallIdsRef.current.has(sig.callId) || (!isGroupSig && batchEndedCallIds.has(sig.callId))) {
             continue;
           }
           if (sig.signalType === 'offer' && sig.sdp) {
@@ -2057,15 +2096,26 @@ export function ChatWorkspace({
         return true;
       })
       .sort((a, b) => {
+        const getLatestTs = (id: string): number => {
+          const list = threads[id];
+          if (!list || list.length === 0) return 0;
+          let max = 0;
+          for (let i = list.length - 1; i >= 0; i--) {
+            const m = list[i];
+            if (!m.gone && m.at > max) max = m.at;
+          }
+          return max;
+        };
+        const lastA = getLatestTs(a);
+        const lastB = getLatestTs(b);
+        if (lastA !== lastB) return lastB - lastA;
         if (a === BOT_ID) return -1;
         if (b === BOT_ID) return 1;
         if (a === OFFICIAL_GROUP_ID) return -1;
         if (b === OFFICIAL_GROUP_ID) return 1;
         if (a === user.id) return -1;
         if (b === user.id) return 1;
-        const lastA = (threads[a] || []).filter((m) => !m.gone).at(-1)?.at || 0;
-        const lastB = (threads[b] || []).filter((m) => !m.gone).at(-1)?.at || 0;
-        return lastB - lastA;
+        return 0;
       });
   }, [contacts, draftIds, filter, getDisplayName, groups, searchQuery, threads, unreadMap, user.id]);
 
@@ -3494,7 +3544,7 @@ export function ChatWorkspace({
               </button>
 
               <textarea
-                rows={1}
+                rows={composerText ? Math.min(4, Math.max(1, composerText.split('\n').length)) : 1}
                 value={composerText}
                 maxLength={getMaxCharsForRole(user.role)}
                 onChange={(e) => {
@@ -3531,7 +3581,9 @@ export function ChatWorkspace({
                     : t.msgPlaceholder
                 }
                 aria-label={t.msgPlaceholder}
-                className="flex-1 min-w-0 bg-transparent border-0 outline-none resize-none py-2.5 px-2 text-[15px] font-medium text-[var(--ink)] placeholder:text-[var(--mute)] max-h-[110px]"
+                className={`flex-1 min-w-0 bg-transparent border-0 outline-none resize-none py-2 px-2 text-[15px] leading-[22px] font-medium text-[var(--ink)] placeholder:text-[var(--mute)] max-h-[110px] ${
+                  composerText ? 'overflow-y-auto' : 'h-[38px] overflow-hidden whitespace-nowrap'
+                }`}
               />
 
               {composerText.trim() || currentPeerId === BOT_ID ? (
