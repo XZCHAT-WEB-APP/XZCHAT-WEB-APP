@@ -959,7 +959,8 @@ async function writeCallSignalKv(kv, recipientId, event) {
     writes.push(kv.put(`calloffer_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 65 }));
   } else if (sigType === 'hangup' || sigType === 'reject') {
     writes.push(kv.delete(`calloffer_box_${recipientId}`).catch(() => {}));
-    writes.push(kv.put(`callend_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 45 }));
+    // Cloudflare KV strictly requires expirationTtl >= 60 seconds!
+    writes.push(kv.put(`callend_box_${recipientId}`, JSON.stringify(event), { expirationTtl: 65 }));
   }
   // When receiver answers or rings, clear the receiver's stale offer box
   if (sigType === 'ringing' || sigType === 'answer') {
@@ -973,7 +974,7 @@ async function drainCallSignalsKv(kv, userId) {
   const [offerBoxRaw, endBoxRaw, listed] = await Promise.all([
     kv.get(`calloffer_box_${userId}`).catch(() => null),
     kv.get(`callend_box_${userId}`).catch(() => null),
-    kv.list({ prefix, limit: 100 }),
+    kv.list({ prefix, limit: 100 }).catch(() => ({ keys: [] })),
   ]);
   const keys = (listed.keys || []).map((k) => k.name).sort();
   const entries = [];
@@ -3138,8 +3139,16 @@ export default {
           drainCallSignalsKv(env.LIMIT_KV, user.id),
           env.LIMIT_KV.get(qKey),
         ]);
-        const relayIncoming = JSON.parse(rawQueue || '[]');
-        if (relayIncoming.length > 0) await env.LIMIT_KV.delete(qKey);
+        let relayIncoming = [];
+        try {
+          const parsedQueue = JSON.parse(rawQueue || '[]');
+          if (Array.isArray(parsedQueue)) relayIncoming = parsedQueue;
+        } catch {
+          relayIncoming = [];
+        }
+        if (relayIncoming.length > 0 || (rawQueue && rawQueue !== '[]')) {
+          await env.LIMIT_KV.delete(qKey).catch(() => {});
+        }
         const incoming = callIncoming.length > 0 ? [...callIncoming, ...relayIncoming] : relayIncoming;
         const activeChatWith = String(url.searchParams.get('activeChatWith') || '').trim();
         let isPartnerTyping = false;
